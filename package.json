@@ -1,0 +1,27 @@
+{
+  "name": "@fkn/sh",
+  "version": "0.0.1",
+  "description": "Lightweight browser Linux shell with FKN WebVPN networking and a synced 9p file explorer.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "fetch-distro": "node scripts/fetch-distro.mjs",
+    "dev": "vite --host 127.0.0.1 --port 4590",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4590 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "verify:spike": "node scripts/verify-spike.mjs"
+  },
+  "dependencies": {
+    "@fkn/lib": "^0.9.88",
+    "ghostty-web": "^0.4.0",
+    "unkernel": "0.2.0-261126-fd204d3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vite-plugin-node-polyfills": "^0.28.0"
+  }
+}

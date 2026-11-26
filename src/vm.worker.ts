@@ -1,0 +1,219 @@
+import './node-shims.ts'
+import { createKernel, MemoryFs, type KernelInstance, type Pty } from 'unkernel/web'
+
+import { createFknNetBackend } from './net-fkn.ts'
+import type { BootTimings, FsEntryInfo, MainToWorker, WorkerToMain } from './protocol.ts'
+
+const post = (msg: WorkerToMain, transfer: Transferable[] = []): void => {
+  self.postMessage(msg, transfer)
+}
+
+const memFs = new MemoryFs({
+  'hello.txt': 'hello from sh.fkn.app 9p mount\n',
+})
+
+memFs.onChange((change) => {
+  post({ type: 'fs:changed', change })
+})
+
+let vm: KernelInstance | null = null
+let pty: Pty | null = null
+let ptyWriteChain: Promise<void> = Promise.resolve()
+
+const normalizePath = (p: string): string => {
+  const parts = p.split('/').filter((part) => part && part !== '.')
+  return parts.length === 0 ? '/' : `/${parts.join('/')}`
+}
+
+const listDir = (dirPath: string): FsEntryInfo[] => {
+  const base = normalizePath(dirPath)
+  const names = memFs.list(base)
+  const entries: FsEntryInfo[] = []
+  for (const name of names) {
+    const full = base === '/' ? `/${name}` : `${base}/${name}`
+    const st = memFs.stat(full)
+    if (!st) continue
+    entries.push({
+      name,
+      path: full,
+      type: st.type,
+      size: st.size ?? 0,
+      mode: st.mode ?? (st.type === 'dir' ? 0o755 : 0o644),
+      mtimeMs: st.mtimeMs ?? Date.now(),
+    })
+  }
+  entries.sort((a, b) => {
+    if (a.type === 'dir' && b.type !== 'dir') return -1
+    if (a.type !== 'dir' && b.type === 'dir') return 1
+    return a.name.localeCompare(b.name)
+  })
+  return entries
+}
+
+async function bootVm(cols: number, rows: number): Promise<void> {
+  ptyWriteChain = Promise.resolve()
+  const bootStart = performance.now()
+  let compileMs: number | null = null
+
+  const kernel = await createKernel({
+    distro: '/distros/alpine.erofs',
+    net: createFknNetBackend(),
+    mounts: {
+      '/home/user/files': memFs,
+    },
+    memoryMiB: 512,
+    consoleSize: { cols, rows },
+    log: (message) => post({ type: 'log', message }),
+    onProgress: (p) => {
+      post({ type: 'boot:progress', stage: p.stage })
+      if (p.stage === 'compiled') {
+        compileMs = Math.round(p.ms)
+      }
+    },
+  })
+
+  vm = kernel
+  const kernelReadyMs = Math.round(performance.now() - bootStart)
+
+  const shell = await kernel.spawn(undefined, undefined, { cols, rows })
+  pty = shell
+  const spawnedMs = Math.round(performance.now() - bootStart)
+  const stats = kernel.stats()
+
+  const timings: BootTimings = {
+    compileMs,
+    kernelReadyMs,
+    spawnedMs,
+    firstOutputMs: null,
+    memoryMiB: kernel.memoryMiB,
+    cpus: stats.cpus,
+    jit: true,
+  }
+  post({ type: 'boot:ready', timings })
+
+  void (async () => {
+    const reader = shell.output.getReader()
+    let sawFirst = false
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        if (value && value.byteLength > 0) {
+          if (!sawFirst) {
+            sawFirst = true
+            post({ type: 'pty:first-output', ms: Math.round(performance.now() - bootStart) })
+          }
+          const copy = new Uint8Array(value)
+          post({ type: 'pty:output', data: copy }, [copy.buffer])
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  })()
+
+  void shell.ended.then(
+    (end) => post({ type: 'pty:exit', summary: JSON.stringify(end) }),
+    (err: unknown) => post({ type: 'pty:exit', summary: err instanceof Error ? err.message : String(err) }),
+  )
+}
+
+async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<void> {
+  try {
+    let result: unknown
+    switch (msg.method) {
+      case 'fs:list':
+        result = listDir(msg.path)
+        break
+      case 'fs:read':
+        result = memFs.readFile(normalizePath(msg.path))
+        break
+      case 'fs:write':
+        memFs.writeFile(
+          normalizePath(msg.path),
+          msg.data,
+          msg.mode !== undefined ? { mode: msg.mode } : undefined,
+        )
+        result = true
+        break
+      case 'fs:mkdir':
+        memFs.mkdirp(normalizePath(msg.path))
+        result = true
+        break
+      case 'fs:rm':
+        memFs.rm(normalizePath(msg.path), { recursive: true, force: true })
+        result = true
+        break
+      case 'fs:rename':
+        memFs.move(normalizePath(msg.from), normalizePath(msg.to))
+        result = true
+        break
+      case 'exec': {
+        if (!vm) throw new Error('Kernel is not booted yet')
+        result = await vm.exec(msg.cmd, msg.args, msg.opts)
+        break
+      }
+      case 'shutdown': {
+        if (vm) {
+          await vm.stop({ code: 0, reason: 'reset' })
+          vm = null
+          pty = null
+          ptyWriteChain = Promise.resolve()
+        }
+        result = true
+        break
+      }
+    }
+    if (result instanceof Uint8Array) {
+      const copy = new Uint8Array(result)
+      post({ type: 'rpc:result', id: msg.id, ok: true, result: copy }, [copy.buffer])
+    } else {
+      post({ type: 'rpc:result', id: msg.id, ok: true, result })
+    }
+  } catch (err: unknown) {
+    post({
+      type: 'rpc:result',
+      id: msg.id,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+}
+
+self.addEventListener('message', (event: MessageEvent<MainToWorker>) => {
+  const msg = event.data
+  if (!msg || typeof msg !== 'object') return
+  if (msg.type === 'boot') {
+    void bootVm(msg.cols, msg.rows).catch((err: unknown) => {
+      post({
+        type: 'boot:error',
+        message: err instanceof Error ? err.message : String(err),
+      })
+    })
+    return
+  }
+  if (msg.type === 'pty:input') {
+    const target = pty
+    if (target) {
+      const data = msg.data
+      ptyWriteChain = ptyWriteChain
+        .then(() => target.write(data))
+        .catch((err: unknown) => {
+          post({
+            type: 'log',
+            message: `pty write failed: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        })
+    }
+    return
+  }
+  if (msg.type === 'pty:resize') {
+    if (pty) {
+      pty.resize(msg.cols, msg.rows)
+    }
+    return
+  }
+  if (msg.type === 'rpc') {
+    void handleRpc(msg)
+  }
+})

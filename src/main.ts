@@ -1,0 +1,418 @@
+import './node-shims.ts'
+import './style.css'
+
+import { relayWorker } from '@fkn/lib'
+import { FitAddon, init as initGhostty, Terminal } from 'ghostty-web'
+
+import type {
+  BootTimings,
+  ExecStringResult,
+  FsEntryInfo,
+  MainToWorker,
+  RpcRequestPayload,
+  StringExecOptions,
+  WorkerToMain,
+} from './protocol.ts'
+
+const MOUNT_ROOT = '/home/user/files'
+
+const statusEl = document.getElementById('status') as HTMLSpanElement
+const toggleSidebarBtn = document.getElementById('toggle-sidebar') as HTMLButtonElement
+const resetBtn = document.getElementById('reset-vm') as HTMLButtonElement
+const sidebarEl = document.getElementById('sidebar') as HTMLElement
+const navUpBtn = document.getElementById('nav-up') as HTMLButtonElement
+const currentPathEl = document.getElementById('current-path') as HTMLSpanElement
+const newFolderBtn = document.getElementById('new-folder') as HTMLButtonElement
+const fileInputEl = document.getElementById('file-input') as HTMLInputElement
+const dropzoneEl = document.getElementById('file-dropzone') as HTMLDivElement
+const terminalWrapEl = document.getElementById('terminal-wrap') as HTMLElement
+const terminalEl = document.getElementById('terminal') as HTMLDivElement
+
+let currentDir = '/'
+let worker: Worker | null = null
+let workerAbort: AbortController | null = null
+let nextRpcId = 1
+const pendingRpc = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>()
+
+let readyResolve!: (timings: BootTimings) => void
+let readyReject!: (err: Error) => void
+let readyPromise = new Promise<BootTimings>((res, rej) => {
+  readyResolve = res
+  readyReject = rej
+})
+let lastTimings: BootTimings | null = null
+let ptyTranscript = ''
+const decoder = new TextDecoder()
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
+
+const joinMemPath = (dir: string, name: string): string => {
+  const cleanDir = dir === '/' ? '' : dir.replace(/\/+$/, '')
+  return `${cleanDir}/${name}`
+}
+
+const toGuestPath = (memPath: string): string =>
+  memPath === '/' ? MOUNT_ROOT : `${MOUNT_ROOT}${memPath.startsWith('/') ? memPath : `/${memPath}`}`
+
+const formatSize = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes}B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`
+  return `${(bytes / (1024 * 1024)).toFixed(1)}M`
+}
+
+function sendWorker(msg: MainToWorker, transfer: Transferable[] = []): void {
+  if (!worker) throw new Error('Worker not started')
+  worker.postMessage(msg, transfer)
+}
+
+function callRpc<T>(msg: RpcRequestPayload, transfer: Transferable[] = []): Promise<T> {
+  const id = nextRpcId++
+  return new Promise<T>((resolve, reject) => {
+    pendingRpc.set(id, {
+      resolve: (v) => resolve(v as T),
+      reject,
+    })
+    sendWorker({ ...msg, type: 'rpc', id } as MainToWorker, transfer)
+  })
+}
+
+async function refreshSidebar(): Promise<FsEntryInfo[]> {
+  currentPathEl.textContent = toGuestPath(currentDir)
+  currentPathEl.title = toGuestPath(currentDir)
+  navUpBtn.disabled = currentDir === '/'
+  const entries = await callRpc<FsEntryInfo[]>({ method: 'fs:list', path: currentDir })
+
+  dropzoneEl.replaceChildren()
+  if (entries.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'file-empty'
+    empty.textContent = 'Empty'
+    dropzoneEl.append(empty)
+    return entries
+  }
+
+  for (const entry of entries) {
+    const row = document.createElement('div')
+    row.className = 'file-row'
+    row.dataset.type = entry.type
+    row.dataset.path = entry.path
+    row.draggable = true
+
+    row.addEventListener('dragstart', (ev) => {
+      ev.dataTransfer?.setData('text/plain', `${shellQuote(toGuestPath(entry.path))} `)
+    })
+
+    const nameSpan = document.createElement('span')
+    nameSpan.className = 'file-name'
+    nameSpan.textContent = entry.type === 'dir' ? `${entry.name}/` : entry.name
+    nameSpan.title = toGuestPath(entry.path)
+
+    const meta = document.createElement('div')
+    meta.className = 'file-meta'
+
+    if (entry.type === 'file') {
+      const sizeSpan = document.createElement('span')
+      sizeSpan.className = 'file-size'
+      sizeSpan.textContent = formatSize(entry.size)
+      meta.append(sizeSpan)
+
+      const dlBtn = document.createElement('button')
+      dlBtn.type = 'button'
+      dlBtn.className = 'icon-btn'
+      dlBtn.textContent = 'dl'
+      dlBtn.title = 'Download'
+      dlBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        void (async () => {
+          const bytes = await callRpc<Uint8Array>({ method: 'fs:read', path: entry.path })
+          const blob = new Blob([new Uint8Array(bytes)])
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = entry.name
+          a.click()
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+        })()
+      })
+      meta.append(dlBtn)
+    }
+
+    const rmBtn = document.createElement('button')
+    rmBtn.type = 'button'
+    rmBtn.className = 'icon-btn danger'
+    rmBtn.textContent = 'x'
+    rmBtn.title = 'Delete'
+    rmBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      void callRpc({ method: 'fs:rm', path: entry.path }).then(() => refreshSidebar())
+    })
+    meta.append(rmBtn)
+
+    row.addEventListener('click', () => {
+      if (entry.type === 'dir') {
+        currentDir = entry.path
+        void refreshSidebar()
+      }
+    })
+
+    row.append(nameSpan, meta)
+    dropzoneEl.append(row)
+  }
+
+  return entries
+}
+
+async function uploadFiles(files: FileList | File[], targetDir = currentDir): Promise<string[]> {
+  const uploaded: string[] = []
+  for (const file of Array.from(files)) {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const dest = joinMemPath(targetDir, file.name)
+    await callRpc({ method: 'fs:write', path: dest, data: bytes }, [bytes.buffer])
+    uploaded.push(toGuestPath(dest))
+  }
+  await refreshSidebar()
+  return uploaded
+}
+
+await initGhostty()
+
+const term = new Terminal({
+  fontSize: 14,
+  cursorBlink: true,
+  scrollback: 5000,
+  theme: {
+    background: '#0d1014',
+    foreground: '#e6edf3',
+    cursor: '#e6edf3',
+  },
+})
+
+const fitAddon = new FitAddon()
+term.loadAddon(fitAddon)
+term.open(terminalEl)
+fitAddon.fit()
+fitAddon.observeResize()
+
+term.onData((data) => {
+  if (worker) {
+    sendWorker({ type: 'pty:input', data })
+  }
+})
+
+term.onResize(({ cols, rows }) => {
+  if (worker) {
+    sendWorker({ type: 'pty:resize', cols, rows })
+  }
+})
+
+async function startSession(): Promise<void> {
+  if (workerAbort) {
+    workerAbort.abort()
+    workerAbort = null
+  }
+  if (worker) {
+    worker.terminate()
+    worker = null
+  }
+  for (const { reject } of pendingRpc.values()) {
+    reject(new Error('VM reset'))
+  }
+  pendingRpc.clear()
+  ptyTranscript = ''
+  lastTimings = null
+  readyPromise = new Promise<BootTimings>((res, rej) => {
+    readyResolve = res
+    readyReject = rej
+  })
+
+  statusEl.textContent = 'relaying'
+  const w = new Worker(new URL('./vm.worker.ts', import.meta.url), {
+    type: 'module',
+    name: 'sh-vm',
+  })
+  worker = w
+  const abort = new AbortController()
+  workerAbort = abort
+
+  w.addEventListener('message', (event: MessageEvent<WorkerToMain>) => {
+    if (worker !== w) return
+    const msg = event.data
+    if (!msg || typeof msg !== 'object') return
+    switch (msg.type) {
+      case 'boot:progress':
+        statusEl.textContent = msg.stage
+        break
+      case 'boot:ready':
+        lastTimings = msg.timings
+        statusEl.textContent = `ready (${msg.timings.spawnedMs} ms)`
+        void refreshSidebar()
+        readyResolve(msg.timings)
+        break
+      case 'pty:first-output':
+        if (lastTimings) {
+          lastTimings = { ...lastTimings, firstOutputMs: msg.ms }
+          statusEl.textContent = `ready (${msg.ms} ms)`
+        }
+        break
+      case 'boot:error':
+        statusEl.textContent = `error: ${msg.message}`
+        readyReject(new Error(msg.message))
+        break
+      case 'pty:output':
+        ptyTranscript += decoder.decode(msg.data, { stream: true })
+        if (ptyTranscript.length > 131072) {
+          ptyTranscript = ptyTranscript.slice(-65536)
+        }
+        term.write(msg.data)
+        break
+      case 'pty:exit':
+        statusEl.textContent = `exited (${msg.summary})`
+        break
+      case 'fs:changed':
+        void refreshSidebar()
+        break
+      case 'log':
+        console.debug('[sh-vm]', msg.message)
+        break
+      case 'rpc:result': {
+        const entry = pendingRpc.get(msg.id)
+        if (!entry) break
+        pendingRpc.delete(msg.id)
+        if (msg.ok) entry.resolve(msg.result)
+        else entry.reject(new Error(msg.error))
+        break
+      }
+    }
+  })
+
+  await relayWorker(w, { unregisterSignal: abort.signal })
+  statusEl.textContent = 'booting'
+  fitAddon.fit()
+  sendWorker({ type: 'boot', cols: term.cols, rows: term.rows })
+}
+
+toggleSidebarBtn.addEventListener('click', () => {
+  const collapsed = sidebarEl.classList.toggle('collapsed')
+  toggleSidebarBtn.setAttribute('aria-expanded', String(!collapsed))
+  requestAnimationFrame(() => fitAddon.fit())
+})
+
+resetBtn.addEventListener('click', () => {
+  term.reset()
+  void startSession()
+})
+
+navUpBtn.addEventListener('click', () => {
+  if (currentDir === '/') return
+  const idx = currentDir.lastIndexOf('/')
+  currentDir = idx <= 0 ? '/' : currentDir.slice(0, idx)
+  void refreshSidebar()
+})
+
+newFolderBtn.addEventListener('click', () => {
+  const name = prompt('Folder name:')?.trim()
+  if (!name || name.includes('/')) return
+  void callRpc({ method: 'fs:mkdir', path: joinMemPath(currentDir, name) }).then(() => refreshSidebar())
+})
+
+fileInputEl.addEventListener('change', () => {
+  if (fileInputEl.files && fileInputEl.files.length > 0) {
+    void uploadFiles(fileInputEl.files).finally(() => {
+      fileInputEl.value = ''
+    })
+  }
+})
+
+dropzoneEl.addEventListener('dragover', (ev) => {
+  ev.preventDefault()
+  dropzoneEl.classList.add('drag-over')
+})
+
+dropzoneEl.addEventListener('dragleave', () => {
+  dropzoneEl.classList.remove('drag-over')
+})
+
+dropzoneEl.addEventListener('drop', (ev) => {
+  ev.preventDefault()
+  dropzoneEl.classList.remove('drag-over')
+  if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+    void uploadFiles(ev.dataTransfer.files)
+  }
+})
+
+terminalWrapEl.addEventListener('dragover', (ev) => {
+  ev.preventDefault()
+  terminalWrapEl.classList.add('drag-over')
+})
+
+terminalWrapEl.addEventListener('dragleave', () => {
+  terminalWrapEl.classList.remove('drag-over')
+})
+
+terminalWrapEl.addEventListener('drop', (ev) => {
+  ev.preventDefault()
+  terminalWrapEl.classList.remove('drag-over')
+  if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+    void uploadFiles(ev.dataTransfer.files).then((paths) => {
+      if (paths.length > 0) {
+        sendWorker({ type: 'pty:input', data: `${paths.map(shellQuote).join(' ')} ` })
+        term.focus()
+      }
+    })
+    return
+  }
+  const text = ev.dataTransfer?.getData('text/plain')
+  if (text) {
+    sendWorker({ type: 'pty:input', data: text })
+    term.focus()
+  }
+})
+
+declare global {
+  interface Window {
+    __shSpike: {
+      waitForReady: () => Promise<BootTimings>
+      getTimings: () => BootTimings | null
+      getPtyTranscript: () => string
+      clearPtyTranscript: () => void
+      writeInput: (data: string) => void
+      exec: (cmd: string, args?: string[], opts?: StringExecOptions) => Promise<ExecStringResult>
+      toggleSidebar: () => boolean
+      getTerminalSize: () => { cols: number; rows: number }
+      listFiles: (path?: string) => Promise<FsEntryInfo[]>
+      writeHostFile: (path: string, content: Uint8Array | string, mode?: number) => Promise<boolean>
+      readHostFile: (path: string) => Promise<Uint8Array>
+      refreshSidebar: () => Promise<FsEntryInfo[]>
+    }
+  }
+}
+
+window.__shSpike = {
+  waitForReady: () => readyPromise,
+  getTimings: () => lastTimings,
+  getPtyTranscript: () => ptyTranscript,
+  clearPtyTranscript: () => {
+    ptyTranscript = ''
+  },
+  writeInput: (data: string) => {
+    sendWorker({ type: 'pty:input', data })
+  },
+  exec: (cmd: string, args?: string[], opts?: StringExecOptions) =>
+    callRpc<ExecStringResult>({ method: 'exec', cmd, args, opts }),
+  toggleSidebar: () => {
+    toggleSidebarBtn.click()
+    return !sidebarEl.classList.contains('collapsed')
+  },
+  getTerminalSize: () => ({ cols: term.cols, rows: term.rows }),
+  listFiles: (path = currentDir) => callRpc<FsEntryInfo[]>({ method: 'fs:list', path }),
+  writeHostFile: (path: string, content: Uint8Array | string, mode?: number) => {
+    const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content)
+    return callRpc<boolean>({ method: 'fs:write', path, data: bytes, mode }, [bytes.buffer])
+  },
+  readHostFile: (path: string) => callRpc<Uint8Array>({ method: 'fs:read', path }),
+  refreshSidebar: () => refreshSidebar(),
+}
+
+void startSession().then(() => {
+  term.focus()
+})

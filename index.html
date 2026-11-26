@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>sh.fkn.app</title>
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="toggle-sidebar" class="btn" type="button" aria-expanded="true">Files</button>
+          <span class="brand">sh.fkn.app</span>
+        </div>
+        <div class="topbar-right">
+          <span id="status" class="status">starting</span>
+          <button id="reset-vm" class="btn" type="button">Reset</button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside id="sidebar" class="sidebar" aria-label="Files">
+          <div class="sidebar-header">
+            <div class="path-bar">
+              <button id="nav-up" class="btn btn-sm" type="button" title="Parent directory">Up</button>
+              <span id="current-path" class="path-text" title="/home/user/files">/home/user/files</span>
+            </div>
+            <div class="sidebar-actions">
+              <button id="new-folder" class="btn btn-sm" type="button">+ Folder</button>
+              <label class="btn btn-sm file-label">
+                Upload
+                <input id="file-input" type="file" multiple hidden />
+              </label>
+            </div>
+          </div>
+
+          <div id="file-dropzone" class="file-list" tabindex="0"></div>
+        </aside>
+
+        <main id="terminal-wrap" class="terminal-wrap">
+          <div id="terminal" class="terminal"></div>
+        </main>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
