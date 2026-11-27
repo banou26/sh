@@ -13,6 +13,7 @@ const outDir = resolve(root, 'public/distros')
 await mkdir(outDir, { recursive: true })
 
 const BUSYBOX_SUID_APK_URL =
+  process.env.SH_BUSYBOX_SUID_URL ||
   'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-suid-1.37.0-r31.apk'
 const BUSYBOX_SUID_APK_FILE = 'busybox-suid.apk'
 const BUSYBOX_SUID_APK_SHA256 = '33b17093e4a43cb2d654462a5062cd6706472cf0d1fe534b01e083c18fd009ae'
@@ -49,7 +50,7 @@ async function fetchUrlBuffer(url, ghReleaseName) {
   }
 }
 
-async function ensureVerifiedAsset({ url, fileName, expectedSha256, label, ghReleaseName }) {
+async function ensureVerifiedAsset({ url, fileName, expectedSha256, label, ghReleaseName, optional = false }) {
   const destPath = resolve(outDir, fileName)
   if (existsSync(destPath)) {
     const existingHash = await sha256File(destPath)
@@ -60,7 +61,15 @@ async function ensureVerifiedAsset({ url, fileName, expectedSha256, label, ghRel
   }
 
   console.log(`Downloading ${label}...`)
-  const buf = await fetchUrlBuffer(url, ghReleaseName)
+  let buf
+  try {
+    buf = await fetchUrlBuffer(url, ghReleaseName)
+  } catch (err) {
+    if (!optional) throw err
+    console.warn(`Warning: optional asset ${fileName} download failed (${err instanceof Error ? err.message : String(err)}); continuing without it`)
+    return
+  }
+
   const actualHash = createHash('sha256').update(buf).digest('hex')
   if (actualHash !== expectedSha256) {
     throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expectedSha256}, got ${actualHash}`)
@@ -93,4 +102,5 @@ await ensureVerifiedAsset({
   fileName: BUSYBOX_SUID_APK_FILE,
   expectedSha256: BUSYBOX_SUID_APK_SHA256,
   label: `${BUSYBOX_SUID_APK_FILE} (busybox=1.37.0-r31)`,
+  optional: true,
 })

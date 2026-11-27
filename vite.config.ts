@@ -38,7 +38,7 @@ const createDistroRangeMiddleware = (distrosDirs: string[]) => {
     } catch {}
     if (!DISTRO_FILE_RE.test(name)) {
       res.writeHead(404, { ...coiHeaders, 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
-      res.end(`no distro image ${name}\n`)
+      res.end(`no distro asset ${name}\n`)
       return
     }
     const file = join(resolveDistroDir(distrosDirs), name)
@@ -53,7 +53,7 @@ const createDistroRangeMiddleware = (distrosDirs: string[]) => {
     } catch {}
     if (size < 0) {
       res.writeHead(404, { ...coiHeaders, 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
-      res.end(`missing distro image ${name}\n`)
+      res.end(`missing distro asset ${name}\n`)
       return
     }
     const method = req.method ?? 'GET'

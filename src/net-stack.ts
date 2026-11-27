@@ -26,13 +26,17 @@ const MAX_PENDING_DNS_QUERIES = 256
 const MAX_REASSEMBLY_BYTES = 512 * 1024
 const MAX_REASSEMBLY_ENTRIES = 32
 const MAX_IPV4_PAYLOAD = 65535 - IP_HEADER_LEN
+const DNS_TXID_ATTEMPTS = 64
 
 /** Sentinel host passed to `NetBackend.connect()` for TCP DNS traffic addressed to `10.0.2.3`. */
 export const DNS_TCP_SENTINEL = '__sh_dns_tcp__'
 
 /** Host handle representing one outbound UDP NAT socket. */
 export interface UdpSocketHandle {
-  /** Send one datagram toward a numeric IPv4 peer. */
+  /**
+   * Send one datagram toward a numeric IPv4 peer.
+   * Callers transfer an isolated copy (not a view into WASM linear memory).
+   */
   send(payload: Uint8Array, port: number, address: string): void
   /** Update the IPv4 TTL used on outgoing datagrams from this socket. */
   setTTL?(ttl: number): void
@@ -42,51 +46,74 @@ export interface UdpSocketHandle {
 
 /** Callbacks delivered by a `UdpTransport` socket back into `FknNetStack`. */
 export interface UdpSocketEvents {
+  /** Deliver an inbound datagram from a remote IPv4/IPv6 peer. */
   onMessage(payload: Uint8Array, remoteAddress: string, remotePort: number): void
+  /** Report a socket or relay error back to the stack. */
   onError(err: Error): void
+  /** Notify the stack that the underlying host UDP socket has closed. */
   onClose(): void
 }
 
 /** Host UDP socket factory backing guest UDP traffic and wire DNS forwarding. */
 export interface UdpTransport {
+  /** Create and bind a new outbound-capable UDP socket. */
   createSocket(ev: UdpSocketEvents): UdpSocketHandle
+  /** Close all open sockets created by this transport. */
   close?(): void
 }
 
 /** Parsed ICMP Echo Reply returned by an `IcmpTransport`. */
 export interface IcmpReply {
+  /** Dotted-quad source IPv4 address of the responder. */
   from: string
+  /** Echo identifier matching the request. */
   id: number
+  /** Echo sequence number matching the request. */
   seq: number
+  /** IPv4 TTL reported on the reply packet. */
   ttl: number
+  /** Echo payload bytes returned by the peer. */
   payload: Uint8Array
 }
 
 /** Parsed ICMP error notice returned by an `IcmpTransport`. */
 export interface IcmpErrorNotice {
+  /** Dotted-quad source IPv4 address of the router or host reporting the error. */
   from: string
+  /** ICMP type (for example `3` Destination Unreachable or `11` Time Exceeded). */
   type: number
+  /** ICMP code refining `type`. */
   code: number
+  /** Optional next-hop MTU for `type = 3, code = 4` (Fragmentation Needed). */
   mtu?: number
 }
 
 /** Pluggable transport for real off-link ICMP Echo requests and error propagation. */
 export interface IcmpTransport {
+  /** Send one ICMP Echo request and deliver either its reply or an ICMP error notice. */
   sendEcho(
     req: { dst: string; id: number; seq: number; ttl: number; payload: Uint8Array },
     cb: { onReply: (reply: IcmpReply) => void; onError: (notice: IcmpErrorNotice) => void },
   ): void
+  /** Release any open ICMP sockets or pending requests. */
   close?(): void
 }
 
 /** Configuration options for `FknNetStack`. */
 export interface FknNetStackOptions extends NetStackOptions {
+  /** Host UDP transport for arbitrary UDP NAT and wire DNS forwarding. */
   udp?: UdpTransport
+  /** Optional host ICMP transport for off-link ping and traceroute errors. */
   icmp?: IcmpTransport
+  /** Ordered list of upstream IPv4 recursive resolvers for `10.0.2.3:53` (default `1.1.1.1`, `8.8.8.8`). */
   dnsUpstreams?: readonly string[]
+  /** Per-upstream timeout in milliseconds before failing over wire DNS queries (default `1500`). */
   dnsTimeoutMs?: number
+  /** Idle duration in milliseconds before reaping inactive UDP NAT sockets (default `120000`). */
   udpIdleTimeoutMs?: number
+  /** Maximum concurrent UDP NAT entries kept open before LRU eviction (default `256`). */
   maxUdpSockets?: number
+  /** Timeout in milliseconds before dropping incomplete IPv4 fragment sets (default `15000`). */
   reassemblyTimeoutMs?: number
 }
 
@@ -124,6 +151,7 @@ interface PendingDnsQuery {
   upstreamTxId: number
   origTxId: number
   origQuery: Uint8Array
+  questionBytes: Uint8Array
   src: number
   sport: number
   dst: number
@@ -153,14 +181,7 @@ function foldChecksum(sum: number): number {
 }
 
 function pseudoHeaderSum(src: number, dst: number, proto: number, l4Len: number): number {
-  return (
-    (src >>> 16) +
-    (src & 0xffff) +
-    (dst >>> 16) +
-    (dst & 0xffff) +
-    proto +
-    l4Len
-  )
+  return (src >>> 16) + (src & 0xffff) + (dst >>> 16) + (dst & 0xffff) + proto + l4Len
 }
 
 /** Parse a dotted-quad IPv4 string (including optional `::ffff:` mapped prefix) into a uint32. */
@@ -204,21 +225,68 @@ function isUnspecifiedIp(ip: number): boolean {
 }
 
 function isIcmpErrorType(icmpType: number): boolean {
-  return (
-    icmpType === 3 ||
-    icmpType === 4 ||
-    icmpType === 5 ||
-    icmpType === 11 ||
-    icmpType === 12
-  )
+  return icmpType === 3 || icmpType === 4 || icmpType === 5 || icmpType === 11 || icmpType === 12
 }
 
 function isEgressRefusalError(err: Error): boolean {
   return /non-public|egress.*refused|eacces|eperm|permission denied/i.test(err.message)
 }
 
-function isMsgSizeError(err: Error): boolean {
-  return /emsgsize|message too long|too large/i.test(err.message)
+function asciiLower(byte: number): number {
+  return byte >= 65 && byte <= 90 ? byte + 32 : byte
+}
+
+/** Extract the single uncompressed DNS question section (QNAME + QTYPE + QCLASS), or `null` if unsupported. */
+function parseDnsQuestion(pkt: Uint8Array): Uint8Array | null {
+  if (pkt.length < 17) return null
+  if ((pkt[2]! & 0x80) !== 0) return null
+  const qdcount = (pkt[4]! << 8) | pkt[5]!
+  if (qdcount !== 1) return null
+
+  let off = 12
+  let sawNull = false
+  while (off < pkt.length) {
+    const labelLen = pkt[off]!
+    if (labelLen === 0) {
+      off += 1
+      sawNull = true
+      break
+    }
+    if ((labelLen & 0xc0) !== 0 || labelLen > 63 || off + 1 + labelLen >= pkt.length) {
+      return null
+    }
+    off += 1 + labelLen
+  }
+
+  if (!sawNull || off + 4 > pkt.length) return null
+  return pkt.slice(12, off + 4)
+}
+
+function dnsReplyMatchesQuestion(reply: Uint8Array, expectedQuestion: Uint8Array): boolean {
+  if (reply.length < 12 + expectedQuestion.length) return false
+  if ((reply[2]! & 0x80) === 0) return false
+  const qdcount = (reply[4]! << 8) | reply[5]!
+  if (qdcount !== 1) return false
+
+  const qnameBytes = expectedQuestion.length - 4
+  let pos = 0
+  while (pos < qnameBytes) {
+    const expectedLen = expectedQuestion[pos]!
+    if (reply[12 + pos]! !== expectedLen) return false
+    pos += 1
+    if (expectedLen === 0) break
+    for (let j = 0; j < expectedLen; j++) {
+      if (pos >= qnameBytes) return false
+      if (asciiLower(reply[12 + pos]!) !== asciiLower(expectedQuestion[pos]!)) return false
+      pos += 1
+    }
+  }
+
+  if (pos !== qnameBytes) return false
+  for (let i = 0; i < 4; i++) {
+    if (reply[12 + qnameBytes + i]! !== expectedQuestion[qnameBytes + i]!) return false
+  }
+  return true
 }
 
 function isContiguous(fragments: FragInterval[], totalLen: number): boolean {
@@ -252,7 +320,6 @@ export class FknNetStack extends NetStack {
   private dnsSock: UdpSocketHandle | null = null
   private dnsSockFailed = false
   private readonly pendingDns = new Map<number, PendingDnsQuery>()
-  private nextDnsTxId = 1
 
   private readonly reassembly = new Map<string, ReassemblyEntry>()
   private reassemblyBytes = 0
@@ -280,7 +347,9 @@ export class FknNetStack extends NetStack {
     const ihl = (f[ETH_HEADER_LEN] & 0x0f) * 4
     if (ihl < IP_HEADER_LEN) return
     const total = dv.getUint16(ETH_HEADER_LEN + 2)
-    if (total < ihl || ETH_HEADER_LEN + total > f.length) return
+    // Match base NetStack: total === 0 can occur on virtual NIC frames meaning full frame length.
+    const end = Math.min(f.length, total ? ETH_HEADER_LEN + total : f.length)
+    if (end < ETH_HEADER_LEN + ihl) return
 
     this.guestMac = f.slice(6, 12)
     const flagsFrag = dv.getUint16(ETH_HEADER_LEN + 6)
@@ -288,11 +357,11 @@ export class FknNetStack extends NetStack {
     const fragOffset = (flagsFrag & 0x1fff) * 8
 
     if (!mf && fragOffset === 0) {
-      this.dispatchIpv4(f, dv, ETH_HEADER_LEN + ihl, ETH_HEADER_LEN + total)
+      this.dispatchIpv4(f, dv, ETH_HEADER_LEN + ihl, end)
       return
     }
 
-    const reassembled = this.pushFragment(f, dv, ihl, ETH_HEADER_LEN + total, fragOffset, mf)
+    const reassembled = this.pushFragment(f, dv, ihl, end, fragOffset, mf)
     if (reassembled) {
       const rdv = new DataView(reassembled.buffer, reassembled.byteOffset, reassembled.byteLength)
       this.dispatchIpv4(reassembled, rdv, ETH_MIN_IPV4_LEN, reassembled.length)
@@ -443,8 +512,8 @@ export class FknNetStack extends NetStack {
   }
 
   private dispatchIpv4(f: Uint8Array, dv: DataView, l4: number, end: number): void {
-    const ttl = f[ETH_HEADER_LEN + 8]
-    const proto = f[ETH_HEADER_LEN + 9]
+    const ttl = f[ETH_HEADER_LEN + 8]!
+    const proto = f[ETH_HEADER_LEN + 9]!
     const src = dv.getUint32(ETH_HEADER_LEN + 12)
     const dst = dv.getUint32(ETH_HEADER_LEN + 16)
 
@@ -475,7 +544,7 @@ export class FknNetStack extends NetStack {
     } else if (proto === PROTO_ICMP) {
       this.handleIcmp(f, dv, src, dst, l4, end, outboundTtl)
     } else if (!isBroadcastIp(dst, this.net, this.mask) && !isMulticastIp(dst)) {
-      this.emitIcmpError(f, dv, l4, end, this.gw, src, dst, ICMP_DEST_UNREACH, 2)
+      this.emitIcmpError(f, dv, l4, end, localTarget ? dst : this.gw, src, dst, ICMP_DEST_UNREACH, 2)
     }
   }
 
@@ -544,7 +613,6 @@ export class FknNetStack extends NetStack {
   private getOrCreateUdpNat(sport: number): UdpNatEntry | null {
     const existing = this.udpNat.get(sport)
     if (existing) {
-      // Refresh insertion order for LRU eviction.
       this.udpNat.delete(sport)
       this.udpNat.set(sport, existing)
       return existing
@@ -571,42 +639,40 @@ export class FknNetStack extends NetStack {
     }
     this.udpNat.set(sport, entry)
 
-    const handle = this.udpTransport!.createSocket({
-      onMessage: (msg, remoteAddress, remotePort) => {
-        if (this.closed || this.udpNat.get(sport) !== entry) return
-        const remoteIp = parseIpv4String(remoteAddress)
-        if (remoteIp === null || remotePort < 1 || remotePort > 65535) return
-        entry.lastActive = Date.now()
-        this.sendUdp(remoteIp, remotePort, this.guest, sport, msg)
-      },
-      onError: (err) => {
-        if (this.closed || this.udpNat.get(sport) !== entry) return
-        this.log?.(`[net] udp :${sport}: ${err.message}`)
-        const quote = entry.lastQuote
-        if (quote) {
-          if (isEgressRefusalError(err)) {
+    let handle: UdpSocketHandle
+    try {
+      handle = this.udpTransport!.createSocket({
+        onMessage: (msg, remoteAddress, remotePort) => {
+          if (this.closed || this.udpNat.get(sport) !== entry) return
+          const remoteIp = parseIpv4String(remoteAddress)
+          if (remoteIp === null || remotePort < 1 || remotePort > 65535) return
+          entry.lastActive = Date.now()
+          this.sendUdp(remoteIp, remotePort, this.guest, sport, msg)
+        },
+        onError: (err) => {
+          if (this.closed || this.udpNat.get(sport) !== entry) return
+          this.log?.(`[net] udp :${sport}: ${err.message}`)
+          const quote = entry.lastQuote
+          // Relay data-port sends ack on queue without per-packet egress errors, so this only fires on async/RPC errors.
+          if (quote && isEgressRefusalError(err)) {
             entry.lastQuote = null
             this.emitIcmpErrorFromQuote(this.gw, entry.lastQuoteSrc, ICMP_DEST_UNREACH, 13, quote)
-          } else if (isMsgSizeError(err)) {
-            entry.lastQuote = null
-            this.emitIcmpErrorFromQuote(
-              this.gw,
-              entry.lastQuoteSrc,
-              ICMP_DEST_UNREACH,
-              4,
-              quote,
-              this.mtu ?? DEFAULT_MTU,
-            )
           }
-        }
-      },
-      onClose: () => {
-        alive = false
-        if (this.udpNat.get(sport) === entry) {
-          this.udpNat.delete(sport)
-        }
-      },
-    })
+        },
+        onClose: () => {
+          alive = false
+          if (this.udpNat.get(sport) === entry) {
+            this.udpNat.delete(sport)
+          }
+        },
+      })
+    } catch (err: unknown) {
+      if (this.udpNat.get(sport) === entry) {
+        this.udpNat.delete(sport)
+      }
+      this.log?.(`[net] udp :${sport}: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
 
     if (!alive) {
       try {
@@ -644,18 +710,17 @@ export class FknNetStack extends NetStack {
   }
 
   private handleWireDnsQuery(q: Uint8Array, src: number, sport: number, dst: number): void {
-    this.stats.dns++
     const origQuery = q.slice()
-    if (!this.udpTransport || this.dnsUpstreams.length === 0 || origQuery.length < 12) {
+    const questionBytes = parseDnsQuestion(origQuery)
+    const upstreamTxId = questionBytes && this.udpTransport && this.dnsUpstreams.length > 0 ? this.allocateDnsTxId() : null
+    const dnsSock = upstreamTxId !== null ? this.ensureDnsSocket() : null
+
+    if (!dnsSock || upstreamTxId === null || !questionBytes) {
       void super.dnsQuery(origQuery, src, sport, dst)
       return
     }
 
-    const dnsSock = this.ensureDnsSocket()
-    if (!dnsSock) {
-      void super.dnsQuery(origQuery, src, sport, dst)
-      return
-    }
+    this.stats.dns++
 
     if (this.pendingDns.size >= MAX_PENDING_DNS_QUERIES) {
       const oldestKey = this.pendingDns.keys().next().value
@@ -666,7 +731,6 @@ export class FknNetStack extends NetStack {
       }
     }
 
-    const upstreamTxId = this.allocateDnsTxId()
     const origTxId = (origQuery[0]! << 8) | origQuery[1]!
     const outboundQuery = origQuery.slice()
     outboundQuery[0] = upstreamTxId >>> 8
@@ -676,6 +740,7 @@ export class FknNetStack extends NetStack {
       upstreamTxId,
       origTxId,
       origQuery,
+      questionBytes,
       src,
       sport,
       dst,
@@ -711,31 +776,41 @@ export class FknNetStack extends NetStack {
       }
     }
 
-    sock = this.udpTransport.createSocket({
-      onMessage: (reply, remoteAddress, remotePort) => {
-        if (this.closed || sockClosed || remotePort !== 53 || reply.length < 2) return
-        if (!this.dnsUpstreams.includes(normalizeIpv4Text(remoteAddress))) return
-        const upstreamTxId = (reply[0]! << 8) | reply[1]!
-        const pending = this.pendingDns.get(upstreamTxId)
-        if (!pending) return
-        this.pendingDns.delete(upstreamTxId)
-        clearTimeout(pending.timer)
-        const fixed = reply.slice()
-        fixed[0] = pending.origTxId >>> 8
-        fixed[1] = pending.origTxId & 0xff
-        this.sendUdp(pending.dst, 53, pending.src, pending.sport, fixed)
-      },
-      onError: (err) => {
-        this.log?.(`[net] dns forwarder error: ${err.message}`)
-        try {
-          sock.close()
-        } catch {}
-        resetSocket(true)
-      },
-      onClose: () => {
-        resetSocket(false)
-      },
-    })
+    try {
+      sock = this.udpTransport.createSocket({
+        onMessage: (reply, remoteAddress, remotePort) => {
+          if (this.closed || sockClosed || remotePort !== 53 || reply.length < 12) return
+          const upstreamTxId = (reply[0]! << 8) | reply[1]!
+          const pending = this.pendingDns.get(upstreamTxId)
+          if (!pending) return
+
+          const remoteIpText = normalizeIpv4Text(remoteAddress)
+          const triedUpstreams = this.dnsUpstreams.slice(0, pending.upstreamIdx + 1)
+          if (!triedUpstreams.includes(remoteIpText)) return
+          if (!dnsReplyMatchesQuestion(reply, pending.questionBytes)) return
+
+          this.pendingDns.delete(upstreamTxId)
+          clearTimeout(pending.timer)
+          const fixed = reply.slice()
+          fixed[0] = pending.origTxId >>> 8
+          fixed[1] = pending.origTxId & 0xff
+          this.sendUdp(pending.dst, 53, pending.src, pending.sport, fixed)
+        },
+        onError: (err) => {
+          this.log?.(`[net] dns forwarder error: ${err.message}`)
+          try {
+            sock.close()
+          } catch {}
+          resetSocket(true)
+        },
+        onClose: () => {
+          resetSocket(false)
+        },
+      })
+    } catch (err: unknown) {
+      this.log?.(`[net] dns forwarder init error: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
 
     if (sockClosed) return null
     this.dnsSock = sock
@@ -764,6 +839,8 @@ export class FknNetStack extends NetStack {
     this.pendingDns.delete(pending.upstreamTxId)
     clearTimeout(pending.timer)
     if (!this.closed) {
+      // super.dnsQuery() increments stats.dns itself, so undo our earlier count first.
+      this.stats.dns = Math.max(0, this.stats.dns - 1)
       void super.dnsQuery(pending.origQuery, pending.src, pending.sport, pending.dst)
     }
   }
@@ -775,15 +852,16 @@ export class FknNetStack extends NetStack {
     this.pendingDns.clear()
   }
 
-  private allocateDnsTxId(): number {
-    for (let i = 0; i <= 0xffff; i++) {
-      const candidate = (this.nextDnsTxId + i) & 0xffff
+  private allocateDnsTxId(): number | null {
+    const buf = new Uint16Array(1)
+    for (let i = 0; i < DNS_TXID_ATTEMPTS; i++) {
+      crypto.getRandomValues(buf)
+      const candidate = buf[0]!
       if (!this.pendingDns.has(candidate)) {
-        this.nextDnsTxId = (candidate + 1) & 0xffff
         return candidate
       }
     }
-    return 0
+    return null
   }
 
   private handleIcmp(
@@ -796,8 +874,8 @@ export class FknNetStack extends NetStack {
     outboundTtl: number,
   ): void {
     if (end - l4 < ICMP_HEADER_LEN) return
-    const type = f[l4]
-    const code = f[l4 + 1]
+    const type = f[l4]!
+    const code = f[l4 + 1]!
     if (type !== ICMP_ECHO_REQUEST || code !== 0) return
 
     if (dst === this.gw || dst === this.dns || dst === this.guest) {
@@ -967,14 +1045,15 @@ export class FknNetStack extends NetStack {
     while (this.reassemblyBytes + copy.length > MAX_REASSEMBLY_BYTES && this.reassembly.size > 0) {
       const oldestKey = this.reassembly.keys().next().value
       if (oldestKey === undefined) break
-      if (oldestKey === key && this.reassembly.size === 1) {
-        this.deleteReassemblyEntry(key)
+      this.deleteReassemblyEntry(oldestKey)
+      if (oldestKey === key) {
         return null
       }
-      this.deleteReassemblyEntry(oldestKey)
     }
 
     if (fragOffset === 0 && !entry.headerQuote) {
+      entry.ttl = ttl
+      entry.tos = tos
       entry.headerQuote = f.slice(ETH_HEADER_LEN, Math.min(frameEnd, payloadStart + 8))
       entry.canSendIcmpError =
         !isBroadcastIp(dst, this.net, this.mask) &&
@@ -1001,7 +1080,6 @@ export class FknNetStack extends NetStack {
       return null
     }
 
-    // Drop duplicate offset if already covered.
     const dup = entry.fragments.some((seg) => seg.offset === fragOffset && seg.data.length === copy.length)
     if (!dup) {
       entry.fragments.push({ offset: fragOffset, data: copy })

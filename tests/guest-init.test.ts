@@ -7,13 +7,17 @@ import {
 } from '../src/guest-init.ts'
 
 describe('guest-init', () => {
-  it('builds sysctl + hosts init script without apk when apk asset is absent', () => {
+  it('builds sysctl + hosts init script without set -e abort or apk when asset is absent', () => {
     const script = buildGuestInitScript(false)
+    expect(script).toContain('set -u')
+    expect(script).not.toContain('set -eu')
     expect(script).toContain('/etc/sysctl.d/99-sh-defaults.conf')
     expect(script).toContain('net.ipv4.ping_group_range = 0 2147483647')
     expect(script).toContain('fs.inotify.max_user_watches = 524288')
     expect(script).toContain('fs.inotify.max_user_instances = 512')
-    expect(script).toContain('/etc/hosts')
+    expect(script).toContain('sysctl -p /etc/sysctl.d/99-sh-defaults.conf >/dev/null || rc=1')
+    expect(script).toContain('if [ ! -e /etc/hosts ]; then')
+    expect(script).toContain('127.0.0.1\\tlocalhost localhost.localdomain')
     expect(script).not.toContain('busybox-suid')
     expect(DEFAULT_SYSCTL_CONF).toContain('net.ipv4.ping_group_range = 0 2147483647')
   })
@@ -21,25 +25,27 @@ describe('guest-init', () => {
   it('includes offline apk install and cleanup trap when apk asset is present', () => {
     const script = buildGuestInitScript(true)
     expect(script).toContain('trap cleanup EXIT INT TERM')
-    expect(script).toContain('apk add --no-network --quiet "$tmp_apk"')
+    expect(script).toContain('apk add --no-network --quiet "$tmp_apk" || rc=1')
   })
 
-  it('executes as root with apk stdin bytes when provided', async () => {
+  it('executes as root with timeout signal and apk stdin bytes when provided', async () => {
     const exec = vi.fn().mockResolvedValue({ stdout: '', stderr: '', exitCode: 0, signal: null })
     const apk = new Uint8Array([1, 2, 3, 4])
 
-    await initGuestEnvironment({ exec }, { busyboxSuidApk: apk })
+    await initGuestEnvironment({ exec }, { busyboxSuidApk: apk }, undefined, 5000)
 
     expect(exec).toHaveBeenCalledTimes(1)
     const [cmd, args, opts] = exec.mock.calls[0]!
     expect(cmd).toBe('/bin/sh')
     expect(args[0]).toBe('-c')
     expect(args[1]).toContain('apk add --no-network --quiet')
-    expect(opts).toEqual({
+    expect(opts).toMatchObject({
       user: 'root',
       encoding: 'utf8',
+      timeout: 5000,
       input: apk,
     })
+    expect(opts.signal).toBeInstanceOf(AbortSignal)
   })
 
   it('logs nonzero init exit status instead of crashing VM boot', async () => {
@@ -56,8 +62,31 @@ describe('guest-init', () => {
     expect(exec).toHaveBeenCalledWith(
       '/bin/sh',
       ['-c', expect.not.stringContaining('apk add')],
-      { user: 'root', encoding: 'utf8' },
+      expect.objectContaining({ user: 'root', encoding: 'utf8' }),
     )
     expect(log).toHaveBeenCalledWith('[init] guest init exited 1: mock warning')
+  })
+
+  it('catches rejected exec and aborts hung init on timeout without failing boot', async () => {
+    const rejectExec = vi.fn().mockRejectedValue(new Error('PtyError: ENODEV'))
+    const log = vi.fn()
+
+    await expect(
+      initGuestEnvironment({ exec: rejectExec }, { busyboxSuidApk: null }, log),
+    ).resolves.toBeUndefined()
+    expect(log).toHaveBeenCalledWith('[init] guest init failed: PtyError: ENODEV')
+
+    const hungExec = vi.fn(
+      (_cmd, _args, opts) =>
+        new Promise<never>((_, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(new Error('ABORTED')), { once: true })
+        }),
+    )
+    const timeoutLog = vi.fn()
+
+    await expect(
+      initGuestEnvironment({ exec: hungExec }, { busyboxSuidApk: null }, timeoutLog, 25),
+    ).resolves.toBeUndefined()
+    expect(timeoutLog).toHaveBeenCalledWith('[init] guest init failed: ABORTED')
   })
 })

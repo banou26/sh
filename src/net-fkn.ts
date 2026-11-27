@@ -304,20 +304,19 @@ export function createFknUdpTransport(log?: (msg: string) => void): UdpTransport
       const handle: UdpSocketHandle = {
         send(payload: Uint8Array, port: number, address: string): void {
           if (closed) return
-          const copy = new Uint8Array(payload)
           if (bound) {
-            sendImmediate(copy, port, address)
+            sendImmediate(payload, port, address)
             return
           }
           while (
             pendingSends.length >= MAX_PRELISTEN_PACKETS ||
-            (pendingSends.length > 0 && pendingBytes + copy.byteLength > MAX_PRELISTEN_BYTES)
+            (pendingSends.length > 0 && pendingBytes + payload.byteLength > MAX_PRELISTEN_BYTES)
           ) {
             const dropped = pendingSends.shift()!
             pendingBytes -= dropped.payload.byteLength
           }
-          pendingSends.push({ payload: copy, port, address })
-          pendingBytes += copy.byteLength
+          pendingSends.push({ payload, port, address })
+          pendingBytes += payload.byteLength
         },
 
         setTTL(ttl: number): void {
@@ -326,6 +325,7 @@ export function createFknUdpTransport(log?: (msg: string) => void): UdpTransport
             pendingTtl = ttl
             return
           }
+          // @fkn/lib/dgram sends setOption over broker RPC while IP sends use the data port, so ordering is best-effort.
           sock.setTTL(ttl)
         },
 

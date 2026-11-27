@@ -2,6 +2,7 @@ import type { KernelInstance } from 'unkernel/web'
 
 const BUSYBOX_SUID_APK_URL = '/distros/busybox-suid.apk'
 const GUEST_TMP_APK_PATH = '/tmp/.sh-busybox-suid.apk'
+const DEFAULT_GUEST_INIT_TIMEOUT_MS = 10_000
 
 /** Standard Linux sysctl defaults applied inside the guest before launching a user shell. */
 export const DEFAULT_SYSCTL_CONF = [
@@ -20,15 +21,19 @@ export interface GuestBootstrapAssets {
 /** Build the POSIX shell command that configures sysctls, `/etc/hosts`, and offline `busybox-suid`. */
 export function buildGuestInitScript(hasBusyboxSuidApk: boolean): string {
   const lines = [
-    'set -eu',
+    'set -u',
+    'rc=0',
     'mkdir -p /etc/sysctl.d',
-    "cat <<'EOF' > /etc/sysctl.d/99-sh-defaults.conf",
+    "cat <<'EOF' > /etc/sysctl.d/99-sh-defaults.conf || rc=1",
     DEFAULT_SYSCTL_CONF.trimEnd(),
     'EOF',
-    'sysctl -p /etc/sysctl.d/99-sh-defaults.conf >/dev/null',
+    'sysctl -p /etc/sysctl.d/99-sh-defaults.conf >/dev/null || rc=1',
+    'if [ ! -e /etc/hosts ]; then',
+    "  printf '127.0.0.1\\tlocalhost localhost.localdomain\\n::1\\t\\tlocalhost localhost.localdomain\\n' > /etc/hosts || rc=1",
+    'fi',
     'h=$(hostname 2>/dev/null || true)',
     "if [ -n \"$h\" ] && ! awk -v host=\"$h\" '{ for (i = 2; i <= NF; i++) if ($i == host) found = 1 } END { exit !found }' /etc/hosts 2>/dev/null; then",
-    "  printf '127.0.1.1\\t%s\\n' \"$h\" >> /etc/hosts",
+    "  printf '127.0.1.1\\t%s\\n' \"$h\" >> /etc/hosts || rc=1",
     'fi',
   ]
 
@@ -37,11 +42,15 @@ export function buildGuestInitScript(hasBusyboxSuidApk: boolean): string {
       `tmp_apk=${GUEST_TMP_APK_PATH}`,
       'cleanup() { rm -f "$tmp_apk"; }',
       'trap cleanup EXIT INT TERM',
-      'cat > "$tmp_apk"',
-      'apk add --no-network --quiet "$tmp_apk"',
+      'if cat > "$tmp_apk"; then',
+      '  apk add --no-network --quiet "$tmp_apk" || rc=1',
+      'else',
+      '  rc=1',
+      'fi',
     )
   }
 
+  lines.push('exit "$rc"')
   return lines.join('\n')
 }
 
@@ -71,22 +80,34 @@ export async function fetchGuestBootstrapAssets(
 
 /**
  * Apply normal Linux user defaults inside a booted kernel before spawning the login shell.
- * Errors are logged rather than aborting boot so a degraded asset fetch never locks out the shell.
+ * Rejections and timeouts are caught and logged so initialization failures never lock out the shell.
  */
 export async function initGuestEnvironment(
   kernel: Pick<KernelInstance, 'exec'>,
   assets: GuestBootstrapAssets,
   log?: (msg: string) => void,
+  timeoutMs = DEFAULT_GUEST_INIT_TIMEOUT_MS,
 ): Promise<void> {
   const hasApk = Boolean(assets.busyboxSuidApk && assets.busyboxSuidApk.byteLength > 0)
   const script = buildGuestInitScript(hasApk)
-  const res = await kernel.exec('/bin/sh', ['-c', script], {
-    user: 'root',
-    encoding: 'utf8',
-    ...(hasApk && assets.busyboxSuidApk ? { input: assets.busyboxSuidApk } : {}),
-  })
-  if (res.exitCode !== 0) {
-    const detail = (res.stderr || res.stdout).trim()
-    log?.(`[init] guest init exited ${String(res.exitCode)}${detail ? `: ${detail}` : ''}`)
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
+
+  try {
+    const res = await kernel.exec('/bin/sh', ['-c', script], {
+      user: 'root',
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      signal: ac.signal,
+      ...(hasApk && assets.busyboxSuidApk ? { input: assets.busyboxSuidApk } : {}),
+    })
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout).trim()
+      log?.(`[init] guest init exited ${String(res.exitCode)}${detail ? `: ${detail}` : ''}`)
+    }
+  } catch (err: unknown) {
+    log?.(`[init] guest init failed: ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    clearTimeout(timer)
   }
 }
