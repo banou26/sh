@@ -118,6 +118,87 @@ async function waitForBootAndPrompt(page) {
   return { timings, promptSeenWallMs: Date.now() - navStart }
 }
 
+async function assertNormalLinuxAndWireNet(page, label, { includeTcpDns = true } = {}) {
+  const sysctlCheck = await page.evaluate(async () => {
+    return await window.__shSpike.exec('sh', [
+      '-c',
+      [
+        'sysctl -n net.ipv4.ping_group_range',
+        'sysctl -n fs.inotify.max_user_watches',
+        'hostname -f',
+        'ls -ld /bin/bbsuid /bin/su /usr/bin/passwd /usr/bin/traceroute',
+      ].join(' && echo ---SEP--- && '),
+    ])
+  })
+  const pingRangeLine = sysctlCheck.stdout.split('---SEP---')[0]?.replace(/\s+/g, ' ').trim()
+  const watchesLine = sysctlCheck.stdout.split('---SEP---')[1]?.trim()
+  assert(
+    sysctlCheck.exitCode === 0 &&
+      pingRangeLine === '0 2147483647' &&
+      watchesLine === '524288' &&
+      sysctlCheck.stdout.includes('/bin/bbsuid'),
+    `${label} normal Linux defaults failed: ${JSON.stringify(sysctlCheck)}`,
+  )
+
+  const unprivIcmp = await page.evaluate(async () => {
+    return await window.__shSpike.exec('sh', [
+      '-c',
+      [
+        'id -u',
+        'ping -c 1 -W 2 10.0.2.2',
+        'ping -c 1 -s 2000 -W 2 10.0.2.2',
+        'traceroute -n -m 2 -w 1 10.0.2.2',
+        'traceroute -n -m 1 -w 1 8.8.8.8',
+      ].join(' && echo ---SEP--- && '),
+    ])
+  })
+  assert(
+    unprivIcmp.exitCode === 0 &&
+      unprivIcmp.stdout.startsWith('1000\n') &&
+      unprivIcmp.stdout.includes('2008 bytes from 10.0.2.2') &&
+      unprivIcmp.stdout.includes('1  10.0.2.2'),
+    `${label} unprivileged ping/fragment/traceroute failed: ${JSON.stringify(unprivIcmp)}`,
+  )
+
+  await page.evaluate(async () => await window.__shSpike.waitForNetReady())
+
+  const wireDns = await page.evaluate(async () => {
+    const t0 = performance.now()
+    const res = await window.__shSpike.exec('sh', [
+      '-c',
+      'nslookup -type=TXT example.com && echo ---DIRECT-UDP--- && nslookup -type=AAAA example.com 8.8.8.8',
+    ])
+    return { ...res, ms: Math.round(performance.now() - t0) }
+  })
+  assert(
+    wireDns.exitCode === 0 &&
+      wireDns.stdout.includes('---DIRECT-UDP---') &&
+      /Server:\s+8\.8\.8\.8/.test(wireDns.stdout) &&
+      wireDns.stdout.includes('Address:'),
+    `${label} wire UDP/DNS probe failed: ${JSON.stringify(wireDns)}`,
+  )
+
+  let tcpDnsMs = null
+  if (includeTcpDns) {
+    // 29-byte A query for example.com (TXID ab cd) prefixed with 2-byte TCP length (00 1d).
+    const tcpDns = await page.evaluate(async () => {
+      const t0 = performance.now()
+      const res = await window.__shSpike.exec('sh', [
+        '-c',
+        "printf '\\x00\\x1d\\xab\\xcd\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01' | nc -w 5 10.0.2.3 53 | dd bs=1 count=4 2>/dev/null | od -tx1 -An",
+      ])
+      return { ...res, ms: Math.round(performance.now() - t0) }
+    })
+    assert(
+      tcpDns.exitCode === 0 && tcpDns.stdout.replace(/\s+/g, ' ').trim().endsWith('ab cd'),
+      `${label} TCP DNS probe failed: ${JSON.stringify(tcpDns)}`,
+    )
+    tcpDnsMs = tcpDns.ms
+  }
+
+  return { udpDnsMs: wireDns.ms, tcpDnsMs }
+}
+
 async function testChromium(baseUrl) {
   const nixChrome = '/etc/profiles/per-user/banou/bin/google-chrome-stable'
   const executablePath = process.env.SH_CHROME || (existsSync(nixChrome) ? nixChrome : undefined)
@@ -226,8 +307,8 @@ async function testChromium(baseUrl) {
       `Chromium reload persistence check failed: ${JSON.stringify(afterReload)}`,
     )
 
-    // WebVPN egress + apk + ssh + 16 MiB dd
-    await page.evaluate(async () => await window.__shSpike.waitForNetReady())
+    // WebVPN egress + normal Linux user + UDP/TCP DNS + apk + ssh + 16 MiB dd
+    const netChecks = await assertNormalLinuxAndWireNet(page, 'Chromium')
 
     const httpProbe = await page.evaluate(async () => {
       const t0 = performance.now()
@@ -297,6 +378,7 @@ async function testChromium(baseUrl) {
       boot,
       reboot,
       resize: { sizeBefore, sizeAfter },
+      ...netChecks,
       httpMs: httpProbe.ms,
       httpsMs: httpsProbe.ms,
       apkMs: apkInstall.ms,
@@ -366,8 +448,8 @@ async function testPlaywrightEngine(name, browserType, launchOpts, baseUrl) {
     })
     assert(afterReload.exitCode === 0 && afterReload.stdout.trim() === 'persist-ok:600', `${name} reload persistence failed: ${JSON.stringify(afterReload)}`)
 
-    console.error(`[verify] ${name}: waiting for FKN data plane & http probe`)
-    await page.evaluate(async () => await window.__shSpike.waitForNetReady())
+    console.error(`[verify] ${name}: waiting for FKN data plane, Linux checks & http probe`)
+    const netChecks = await assertNormalLinuxAndWireNet(page, name)
 
     const httpProbe = await page.evaluate(async () => {
       const t0 = performance.now()
@@ -380,7 +462,7 @@ async function testPlaywrightEngine(name, browserType, launchOpts, baseUrl) {
     assert(consoleErrors.length === 0, `${name} console.errors: ${JSON.stringify(consoleErrors)}`)
 
     console.error(`[verify] ${name}: passed`)
-    return { ok: true, boot, reboot, httpMs: httpProbe.ms, support }
+    return { ok: true, boot, reboot, ...netChecks, httpMs: httpProbe.ms, support }
   } finally {
     await context.close().catch(() => {})
     rmSync(profileDir, { recursive: true, force: true })
@@ -502,9 +584,11 @@ async function runRealSafari(baseUrl) {
         try {
           await window.__shSpike.waitForReady();
           const check = await window.__shSpike.exec('sh', ['-c', 'cat /home/user/files/safari.txt && printf ":" && stat -c %a /home/user/files/safari.txt']);
+          const linuxCheck = await window.__shSpike.exec('sh', ['-c', 'sysctl -n net.ipv4.ping_group_range && ping -c 1 -s 2000 -W 2 10.0.2.2 && traceroute -n -m 1 -w 1 8.8.8.8']);
           await window.__shSpike.waitForNetReady();
+          const wireDns = await window.__shSpike.exec('sh', ['-c', 'nslookup -type=TXT example.com && nslookup -type=AAAA example.com 8.8.8.8']);
           const http = await window.__shSpike.exec('sh', ['-c', 'out=$(wget -qO- http://example.com) && printf "%s\\n" "$out" | head -n 5']);
-          done({ ok: true, check, http });
+          done({ ok: true, check, linuxCheck, wireDns, http });
         } catch (err) {
           done({ ok: false, error: String(err) });
         }
@@ -520,9 +604,14 @@ async function runRealSafari(baseUrl) {
       afterReload.ok &&
         afterReload.check.exitCode === 0 &&
         afterReload.check.stdout.trim() === 'safari-ok:600' &&
+        afterReload.linuxCheck.exitCode === 0 &&
+        afterReload.linuxCheck.stdout.includes('2008 bytes from 10.0.2.2') &&
+        afterReload.linuxCheck.stdout.includes('1  10.0.2.2') &&
+        afterReload.wireDns.exitCode === 0 &&
+        afterReload.wireDns.stdout.includes('8.8.8.8') &&
         afterReload.http.exitCode === 0 &&
         afterReload.http.stdout.includes('Example Domain'),
-      `Safari reload/HTTP failed: ${JSON.stringify(afterReload)}`,
+      `Safari reload/Linux/UDP/HTTP failed: ${JSON.stringify(afterReload)}`,
     )
 
     return { ok: true, envInfo, boot }

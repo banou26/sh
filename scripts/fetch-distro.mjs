@@ -12,6 +12,11 @@ const releaseBase = `https://github.com/pithings/unkernel/releases/download/${ta
 const outDir = resolve(root, 'public/distros')
 await mkdir(outDir, { recursive: true })
 
+const BUSYBOX_SUID_APK_URL =
+  'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-suid-1.37.0-r31.apk'
+const BUSYBOX_SUID_APK_FILE = 'busybox-suid.apk'
+const BUSYBOX_SUID_APK_SHA256 = '33b17093e4a43cb2d654462a5062cd6706472cf0d1fe534b01e083c18fd009ae'
+
 async function sha256File(filePath) {
   const hash = createHash('sha256')
   const stream = createReadStream(filePath)
@@ -21,29 +26,53 @@ async function sha256File(filePath) {
   return hash.digest('hex')
 }
 
-async function fetchBuffer(name) {
-  const url = `${releaseBase}/${name}`
+async function fetchUrlBuffer(url, ghReleaseName) {
   try {
     const res = await fetch(url, { redirect: 'follow' })
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`)
     return Buffer.from(await res.arrayBuffer())
   } catch (err) {
-    const tmpFile = resolve(outDir, `${name}.gh-tmp`)
+    if (!ghReleaseName) throw err
+    const tmpFile = resolve(outDir, `${ghReleaseName}.gh-tmp`)
     try {
-      execFileSync('gh', ['release', 'download', tag, '--repo', 'pithings/unkernel', '--pattern', name, '--output', tmpFile, '--clobber'], {
-        stdio: 'inherit',
-      })
+      execFileSync(
+        'gh',
+        ['release', 'download', tag, '--repo', 'pithings/unkernel', '--pattern', ghReleaseName, '--output', tmpFile, '--clobber'],
+        { stdio: 'inherit' },
+      )
     } catch {
       throw err
     }
     const buf = await readFile(tmpFile)
-    await rename(tmpFile, resolve(outDir, name))
+    await rename(tmpFile, resolve(outDir, ghReleaseName))
     return buf
   }
 }
 
+async function ensureVerifiedAsset({ url, fileName, expectedSha256, label, ghReleaseName }) {
+  const destPath = resolve(outDir, fileName)
+  if (existsSync(destPath)) {
+    const existingHash = await sha256File(destPath)
+    if (existingHash === expectedSha256) {
+      console.log(`${fileName} already up to date (${existingHash})`)
+      return
+    }
+  }
+
+  console.log(`Downloading ${label}...`)
+  const buf = await fetchUrlBuffer(url, ghReleaseName)
+  const actualHash = createHash('sha256').update(buf).digest('hex')
+  if (actualHash !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expectedSha256}, got ${actualHash}`)
+  }
+  const tmpPath = `${destPath}.tmp`
+  await writeFile(tmpPath, buf)
+  await rename(tmpPath, destPath)
+  console.log(`Verified ${fileName} (${buf.length} bytes, sha256=${actualHash})`)
+}
+
 const distrosPath = resolve(outDir, 'distros.json')
-const distrosBuf = await fetchBuffer('distros.json')
+const distrosBuf = await fetchUrlBuffer(`${releaseBase}/distros.json`, 'distros.json')
 await writeFile(distrosPath, distrosBuf)
 const distrosManifest = JSON.parse(distrosBuf.toString('utf8'))
 const alpine = distrosManifest.distros?.find((d) => d.name === 'alpine')
@@ -51,22 +80,17 @@ if (!alpine) {
   throw new Error(`alpine entry not found in distros.json for ${tag}`)
 }
 
-const erofsPath = resolve(outDir, alpine.file)
-if (existsSync(erofsPath)) {
-  const existingHash = await sha256File(erofsPath)
-  if (existingHash === alpine.sha256) {
-    console.log(`${alpine.file} already up to date (${existingHash})`)
-    process.exit(0)
-  }
-}
+await ensureVerifiedAsset({
+  url: `${releaseBase}/${alpine.file}`,
+  fileName: alpine.file,
+  expectedSha256: alpine.sha256,
+  label: `${alpine.file} (${alpine.size} bytes) from ${tag}`,
+  ghReleaseName: alpine.file,
+})
 
-console.log(`Downloading ${alpine.file} (${alpine.size} bytes) from ${tag}...`)
-const erofsBuf = await fetchBuffer(alpine.file)
-const actualHash = createHash('sha256').update(erofsBuf).digest('hex')
-if (actualHash !== alpine.sha256) {
-  throw new Error(`SHA-256 mismatch for ${alpine.file}: expected ${alpine.sha256}, got ${actualHash}`)
-}
-const tmpErofs = `${erofsPath}.tmp`
-await writeFile(tmpErofs, erofsBuf)
-await rename(tmpErofs, erofsPath)
-console.log(`Verified ${alpine.file} (${erofsBuf.length} bytes, sha256=${actualHash})`)
+await ensureVerifiedAsset({
+  url: BUSYBOX_SUID_APK_URL,
+  fileName: BUSYBOX_SUID_APK_FILE,
+  expectedSha256: BUSYBOX_SUID_APK_SHA256,
+  label: `${BUSYBOX_SUID_APK_FILE} (busybox=1.37.0-r31)`,
+})

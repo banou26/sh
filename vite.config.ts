@@ -17,7 +17,7 @@ const coiHeaders = {
   'Referrer-Policy': 'no-referrer',
 }
 
-const DISTRO_FILE_RE = /^[a-z0-9]+(?:-([0-9a-f]{16}))?\.(?:erofs|ext4)$/
+const DISTRO_FILE_RE = /^[a-z0-9][a-z0-9-]*\.(?:erofs|ext4|apk)$/
 
 const matchesEtag = (value: string, etag: string): boolean =>
   value.trim() === '*' || value.split(',').some((token) => token.trim().replace(/^W\//, '') === etag)
@@ -203,6 +203,7 @@ export default defineConfig({
       '@fkn/lib/account',
       '@fkn/lib/api',
       '@fkn/lib/cloud/fs',
+      '@fkn/lib/dgram',
       '@fkn/lib/dns',
       '@fkn/lib/net',
     ],

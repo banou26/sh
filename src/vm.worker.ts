@@ -1,8 +1,9 @@
 import './node-shims.ts'
 import { checkSupport, createKernel, MemoryFs, type KernelInstance, type Pty } from 'unkernel/web'
 
+import { fetchGuestBootstrapAssets, initGuestEnvironment } from './guest-init.ts'
 import { normalizePath } from './manifest.ts'
-import { createFknNetBackend, warmFknDataPlane } from './net-fkn.ts'
+import { createFknNetStack, warmFknDataPlane } from './net-fkn.ts'
 import { OpfsStore } from './opfs-store.ts'
 import type {
   BootTimings,
@@ -66,16 +67,18 @@ async function bootVm(cols: number, rows: number): Promise<void> {
 
   const bootStart = performance.now()
   let compileMs: number | null = null
+  const log = (message: string): void => post({ type: 'log', message })
+  const bootstrapPromise = fetchGuestBootstrapAssets(log)
 
   const kernel = await createKernel({
     distro: '/distros/alpine.erofs',
-    net: createFknNetBackend(),
+    net: createFknNetStack({ log }),
     mounts: {
       '/home/user/files': memFs,
     },
     memoryMiB: 512,
     consoleSize: { cols, rows },
-    log: (message) => post({ type: 'log', message }),
+    log,
     onProgress: (p) => {
       post({ type: 'boot:progress', stage: p.stage })
       if (p.stage === 'compiled') {
@@ -86,6 +89,8 @@ async function bootVm(cols: number, rows: number): Promise<void> {
 
   vm = kernel
   const kernelReadyMs = Math.round(performance.now() - bootStart)
+  const bootstrapAssets = await bootstrapPromise
+  await initGuestEnvironment(kernel, bootstrapAssets, log)
 
   const shell = await kernel.spawn(undefined, undefined, { cols, rows })
   pty = shell
