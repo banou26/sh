@@ -99,12 +99,21 @@ const validateHashSegment = (sha256: string): string => {
   return sha256
 }
 
+/** Generate a random opaque identifier without exposing file names or hashes. */
+export const createOpaqueId = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 /** Derive the content-addressed OPFS blob filename for a SHA-256 hex digest. */
 export const opfsBlobNameForHash = (sha256: string): string => validateHashSegment(sha256)
 
-/** Derive a content-addressed `@fkn/lib/cloud/fs` blob key (`sh/blobs/<sha256>`). */
-export const cloudBlobKeyForHash = (sha256: string): string =>
-  `sh/blobs/${validateHashSegment(sha256)}`
+/** Generate a random opaque `@fkn/lib/cloud/fs` blob key (`sh/blobs/<id>`). */
+export const createCloudBlobKey = (): string => `sh/blobs/${createOpaqueId()}`
 
 export const entryTimestamp = (entry: PersistedEntry): number =>
   entry.type === 'deleted' ? entry.deletedAt : entry.updatedAt

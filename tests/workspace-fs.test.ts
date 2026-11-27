@@ -1,7 +1,7 @@
 import { MemoryFs } from 'unkernel/web'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { cloudBlobKeyForHash, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
+import { createCloudBlobKey, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
 import { OpfsStore, type ManifestReadResult, type WorkspaceBlobStore } from '../src/opfs-store.ts'
 import { createWorkspaceEngine } from '../src/workspace-fs.ts'
 
@@ -190,7 +190,7 @@ describe('createWorkspaceEngine invariants', () => {
             mtimeMs: oldFileTs,
             updatedAt: oldFileTs,
             sha256: hash,
-            blobKey: cloudBlobKeyForHash(hash),
+            blobKey: createCloudBlobKey(),
           },
           '/links': { type: 'dir', mode: 0o755, mtimeMs: oldDirTs, updatedAt: oldDirTs },
           '/links/current': {
@@ -295,7 +295,7 @@ describe('createWorkspaceEngine invariants', () => {
             mtimeMs: 500,
             updatedAt: 500,
             sha256: presentHash,
-            blobKey: cloudBlobKeyForHash(presentHash),
+            blobKey: createCloudBlobKey(),
           },
           '/missing-blob.txt': {
             type: 'file',
@@ -304,7 +304,7 @@ describe('createWorkspaceEngine invariants', () => {
             mtimeMs: 500,
             updatedAt: 500,
             sha256: missingHash,
-            blobKey: cloudBlobKeyForHash(missingHash),
+            blobKey: createCloudBlobKey(),
           },
         },
       },
@@ -380,7 +380,7 @@ describe('createWorkspaceEngine invariants', () => {
             mtimeMs: 100,
             updatedAt: 100,
             sha256: bobHash,
-            blobKey: cloudBlobKeyForHash(bobHash),
+            blobKey: createCloudBlobKey(),
           },
         },
       },
@@ -415,6 +415,21 @@ describe('createWorkspaceEngine invariants', () => {
     expect(flushed.manifest.entries['/target.txt']).toMatchObject({
       sha256: await sha256Hex(new TextEncoder().encode('bbbb')),
     })
+
+    // Preserves blobKey on chmod (no blob reupload), rotates opaque blobKey on content change.
+    const keyBeforeChmod = (flushed.manifest.entries['/target.txt'] as { blobKey: string }).blobKey
+    memFs.setattr('/target.txt', { mode: 0o600 })
+    const afterChmod = await engine.flush()
+    expect(afterChmod.manifest.entries['/target.txt']).toMatchObject({
+      mode: 0o600,
+      blobKey: keyBeforeChmod,
+    })
+
+    memFs.writeFile('/target.txt', 'cccc', { mode: 0o600 })
+    const afterContent = await engine.flush()
+    const keyAfterContent = (afterContent.manifest.entries['/target.txt'] as { blobKey: string }).blobKey
+    expect(keyAfterContent).not.toBe(keyBeforeChmod)
+    expect(keyAfterContent.startsWith('sh/blobs/')).toBe(true)
 
     engine.dispose()
   })
@@ -454,7 +469,7 @@ describe('createWorkspaceEngine invariants', () => {
           mtimeMs: childTs,
           updatedAt: childTs,
           sha256: remoteFileHash,
-          blobKey: cloudBlobKeyForHash(remoteFileHash),
+          blobKey: createCloudBlobKey(),
         },
         '/deep/sym/link': {
           type: 'symlink',

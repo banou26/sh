@@ -12,7 +12,7 @@ import {
   type CloudStoragePort,
   type LocalFsBridge,
 } from '../src/cloud-sync.ts'
-import { cloudBlobKeyForHash, MAX_CLOUD_OBJECT_BYTES, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
+import { MAX_CLOUD_OBJECT_BYTES, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
 import type { ManifestReadResult, WorkspaceBlobStore } from '../src/opfs-store.ts'
 import { createWorkspaceEngine } from '../src/workspace-fs.ts'
 
@@ -170,7 +170,7 @@ describe('error classifiers', () => {
 })
 
 describe('createCloudSyncController with real WorkspaceEngine', () => {
-  it('syncs SSH keys with 0600 mode using content-addressed blobs and propagates deletes', async () => {
+  it('syncs SSH keys with 0600 mode using opaque random blob keys and propagates deletes', async () => {
     const cloud = new FakeCloudStore()
     const devA = await makeDevice()
     const devB = await makeDevice()
@@ -178,26 +178,30 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     devA.memFs.mkdirp('/.ssh', { mode: 0o700 })
     devA.memFs.writeFile('/.ssh/id_ed25519', 'PRIVATE-KEY', { mode: 0o600 })
     const keyHash = await sha256Hex(new TextEncoder().encode('PRIVATE-KEY'))
-    const keyBlob = cloudBlobKeyForHash(keyHash)
 
     const syncA = createCloudSyncController(cloud.port(), devA.bridge)
     const syncB = createCloudSyncController(cloud.port(), devB.bridge)
 
     await syncA.start()
     expect(syncA.getState().status).toBe('synced')
+
+    const uploadedManifest = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    const uploadedKeyEntry = uploadedManifest.entries['/.ssh/id_ed25519']
+    expect(uploadedKeyEntry?.type).toBe('file')
+    if (uploadedKeyEntry?.type !== 'file') throw new Error('expected file entry')
+    const keyBlob = uploadedKeyEntry.blobKey
+    expect(keyBlob.startsWith('sh/blobs/')).toBe(true)
+    expect(keyBlob).not.toContain('id_ed25519')
+    expect(keyBlob).not.toContain(keyHash)
     expect(cloud.currentFiles().has(keyBlob)).toBe(true)
-    expect([...cloud.currentFiles().keys()].some((k) => k.includes('id_ed25519'))).toBe(false)
 
     await syncB.start()
     expect(syncB.getState().status).toBe('synced')
     expect(devB.memFs.readText('/.ssh/id_ed25519')).toBe('PRIVATE-KEY')
     expect(devB.memFs.stat('/.ssh/id_ed25519')?.mode).toBe(0o600)
 
-    const rmTs = Date.now() + 500
     devB.memFs.rm('/.ssh/id_ed25519')
-    // Ensure timestamp is strictly newer than initial write even inside same millisecond.
     await new Promise((r) => setTimeout(r, 5))
-    expect(rmTs).toBeGreaterThan(0)
     await syncB.syncNow()
     expect(cloud.currentFiles().has(keyBlob)).toBe(false)
 
@@ -215,7 +219,7 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     const now = Date.now()
     const bytes = new TextEncoder().encode('hello')
     const hash = await sha256Hex(bytes)
-    const blobKey = cloudBlobKeyForHash(hash)
+    const blobKey = 'sh/blobs/remote-existing'
     cloud.currentFiles().set(
       'sh/meta.json',
       new TextEncoder().encode(
@@ -287,13 +291,17 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
     await ctrl.start()
     expect(ctrl.getState().status).toBe('synced')
-    const aliceHash = await sha256Hex(new TextEncoder().encode('from-alice'))
-    expect(cloud.filesByAccount.get('banou')?.has(cloudBlobKeyForHash(aliceHash))).toBe(true)
+    const aliceManifest = parseManifestBytes(cloud.filesByAccount.get('banou')!.get('sh/meta.json')!)
+    const aliceKey = aliceManifest.entries['/secret-a.txt']
+    expect(aliceKey?.type).toBe('file')
+    if (aliceKey?.type !== 'file') throw new Error('expected alice file')
+    expect(cloud.filesByAccount.get('banou')?.has(aliceKey.blobKey)).toBe(true)
 
     // Pre-populate Bob's cloud workspace.
     cloud.accountName = 'bob'
     const bobBytes = new TextEncoder().encode('bob-notes')
     const bobHash = await sha256Hex(bobBytes)
+    const bobKey = 'sh/blobs/bob-note-1'
     cloud.currentFiles().set(
       'sh/meta.json',
       new TextEncoder().encode(
@@ -309,17 +317,17 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
               mtimeMs: 100,
               updatedAt: 100,
               sha256: bobHash,
-              blobKey: cloudBlobKeyForHash(bobHash),
+              blobKey: bobKey,
             },
           },
         } satisfies PersistedManifest),
       ),
     )
-    cloud.currentFiles().set(cloudBlobKeyForHash(bobHash), bobBytes)
+    cloud.currentFiles().set(bobKey, bobBytes)
 
     // Switch active account back to Alice for a moment, trigger a mid-flight switch to Bob.
     cloud.accountName = 'banou'
-    await ctrl.stop()
+    ctrl.stop()
     const writesUnderAliceAfterSwitch: string[] = []
     let switchedOnce = false
     const basePort = cloud.port()
@@ -350,7 +358,6 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     expect(writesUnderAliceAfterSwitch).toEqual([])
     expect(ctrl2.getState().status).toBe('synced')
     expect(ctrl2.getState().accountName).toBe('bob')
-    // Alice's files were NEVER uploaded to Bob's account, and local MemFS replaced with Bob's files.
     const bobManifest = parseManifestBytes(cloud.filesByAccount.get('bob')!.get('sh/meta.json')!)
     expect(bobManifest.entries['/secret-a.txt']).toBeUndefined()
     expect(bobManifest.entries['/alice-unsynced.txt']).toBeUndefined()
@@ -370,13 +377,11 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     await ctrl.start()
     expect(ctrl.getState().status).toBe('synced')
 
-    // Switch to brand-new Charlie whose cloud storage is completely empty (remote === null).
     cloud.switchAccount('charlie')
     await ctrl.syncNow()
     expect(ctrl.getState().status).toBe('synced')
     expect(dev.memFs.exists('/alice.txt')).toBe(false)
 
-    // Subsequent edits in Charlie survive and upload cleanly without triggering replaceRemote.
     dev.memFs.writeFile('/charlie.txt', 'charlie-data', { mode: 0o644 })
     await new Promise((r) => setTimeout(r, 5))
     await ctrl.syncNow()
@@ -418,9 +423,11 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     dev.engine.dispose()
   })
 
-  it('rejects downloaded blobs whose hash mismatches manifest sha256', async () => {
+  it('skips corrupted remote downloads without halting other downloads or local uploads (N2)', async () => {
     const cloud = new FakeCloudStore()
-    const expectedHash = await sha256Hex(new TextEncoder().encode('authentic'))
+    const expectedTamperedHash = await sha256Hex(new TextEncoder().encode('authentic'))
+    const goodBytes = new TextEncoder().encode('good-remote-content')
+    const goodHash = await sha256Hex(goodBytes)
     cloud.currentFiles().set(
       'sh/meta.json',
       new TextEncoder().encode(
@@ -435,21 +442,89 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
               size: 9,
               mtimeMs: 500,
               updatedAt: 500,
-              sha256: expectedHash,
-              blobKey: cloudBlobKeyForHash(expectedHash),
+              sha256: expectedTamperedHash,
+              blobKey: 'sh/blobs/tampered-key',
+            },
+            '/good.txt': {
+              type: 'file',
+              mode: 0o600,
+              size: goodBytes.byteLength,
+              mtimeMs: 500,
+              updatedAt: 500,
+              sha256: goodHash,
+              blobKey: 'sh/blobs/good-key',
             },
           },
         } satisfies PersistedManifest),
       ),
     )
-    cloud.currentFiles().set(cloudBlobKeyForHash(expectedHash), new TextEncoder().encode('corrupted'))
+    cloud.currentFiles().set('sh/blobs/tampered-key', new TextEncoder().encode('corrupted'))
+    cloud.currentFiles().set('sh/blobs/good-key', goodBytes)
 
     const dev = await makeDevice()
+    dev.memFs.writeFile('/local-ok.txt', 'from-local', { mode: 0o644 })
+
     const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
     await ctrl.start()
-    expect(ctrl.getState().status).toBe('error')
-    expect(ctrl.getState().error).toContain('integrity mismatch')
+    expect(ctrl.getState().status).toBe('synced')
+    expect(ctrl.getState().error).toContain('corrupted remote file')
     expect(dev.memFs.exists('/tampered.txt')).toBe(false)
+    expect(dev.memFs.readText('/good.txt')).toBe('good-remote-content')
+
+    const saved = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    expect(saved.entries['/local-ok.txt']?.type).toBe('file')
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
+  it('refuses uploading mismatched bytes when a file changes between flush and upload, then resyncs cleanly (N1)', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    dev.memFs.writeFile('/live.txt', 'version-1', { mode: 0o644 })
+
+    const baseBridge = dev.bridge
+    let tamperedOnce = false
+    const uploadedBlobPayloads: Array<{ blobKey: string; text: string }> = []
+    const basePort = cloud.port()
+    const spyPort: CloudStoragePort = {
+      ...basePort,
+      writeFile: async (blobKey, data) => {
+        uploadedBlobPayloads.push({ blobKey, text: new TextDecoder().decode(data) })
+        return basePort.writeFile(blobKey, data)
+      },
+    }
+    const racingBridge: LocalFsBridge = {
+      ...baseBridge,
+      readFile: async (path: string) => {
+        if (!tamperedOnce && path === '/live.txt') {
+          tamperedOnce = true
+          // Simulate concurrent guest write between flush() and upload readFile().
+          await new Promise((r) => setTimeout(r, 5))
+          dev.memFs.writeFile('/live.txt', 'version-2', { mode: 0o644 })
+        }
+        return baseBridge.readFile(path)
+      },
+    }
+
+    const ctrl = createCloudSyncController(spyPort, racingBridge)
+    await ctrl.start()
+
+    expect(tamperedOnce).toBe(true)
+    expect(ctrl.getState().status).toBe('synced')
+    expect(ctrl.getState().error).toBeNull()
+    // Stale 'version-2' must never be stored under version-1's blobKey; final upload has version-2 hash.
+    const finalRemote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    const finalEntry = finalRemote.entries['/live.txt']
+    expect(finalEntry?.type).toBe('file')
+    if (finalEntry?.type !== 'file') throw new Error('expected file entry')
+    expect(finalEntry.sha256).toBe(await sha256Hex(new TextEncoder().encode('version-2')))
+    expect(uploadedBlobPayloads.filter((u) => u.blobKey === finalEntry.blobKey).map((u) => u.text)).toEqual([
+      'version-2',
+    ])
+    // Ensure only 1 upload happened for /live.txt (version-1's blobKey was never written).
+    const liveKeysUploaded = uploadedBlobPayloads.filter((u) => u.text === 'version-2')
+    expect(liveKeysUploaded.length).toBe(1)
 
     ctrl.stop()
     dev.engine.dispose()
@@ -460,7 +535,7 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     const dev = await makeDevice()
     const prevBytes = new TextEncoder().encode('v1-content')
     const prevHash = await sha256Hex(prevBytes)
-    const prevKey = cloudBlobKeyForHash(prevHash)
+    const prevKey = 'sh/blobs/prev-v1'
     cloud.currentFiles().set(
       'sh/meta.json',
       new TextEncoder().encode(
@@ -484,13 +559,14 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     )
     cloud.currentFiles().set(prevKey, prevBytes)
 
-    // Populate local files cleanly after seeded remote timestamp.
     await new Promise((r) => setTimeout(r, 10))
     const v2Bytes = new TextEncoder().encode('v2-content-rejected')
-    const v2Hash = await sha256Hex(v2Bytes)
-    const v2Key = cloudBlobKeyForHash(v2Hash)
     dev.memFs.writeFile('/fail.txt', v2Bytes, { mode: 0o644 })
     dev.memFs.writeFile('/ok.txt', 'ok-content', { mode: 0o644 })
+    const flushedBefore = await dev.engine.flush()
+    const v2Entry = flushedBefore.manifest.entries['/fail.txt']
+    if (v2Entry?.type !== 'file') throw new Error('expected /fail.txt entry')
+    const v2Key = v2Entry.blobKey
 
     const callOrder: string[] = []
     const basePort = cloud.port()
@@ -518,17 +594,12 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     expect(ctrl.getState().status).toBe('synced')
     expect(ctrl.getState().error).toContain('Skipped 1 file(s)')
 
-    const okHash = await sha256Hex(new TextEncoder().encode('ok-content'))
-    expect(cloud.currentFiles().has(cloudBlobKeyForHash(okHash))).toBe(true)
     const savedRemote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
     expect(savedRemote.entries['/ok.txt']).toBeDefined()
     expect(savedRemote.entries['/fail.txt']).toMatchObject({ sha256: prevHash })
-    // Previous blob of skipped upload was NOT deleted.
     expect(cloud.currentFiles().has(prevKey)).toBe(true)
 
-    // Verify oversized file check + delete-after-writeManifest ordering cleanly.
     const bigPath = '/huge.bin'
-    const bigHash = 'deadbeef'
     const bigLocal = await makeDevice()
     bigLocal.memFs.writeFile('/small.txt', 'small-v2', { mode: 0o644 })
     const flushed = await bigLocal.bridge.flush()
@@ -538,8 +609,8 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
       size: MAX_CLOUD_OBJECT_BYTES + 1,
       mtimeMs: Date.now(),
       updatedAt: Date.now(),
-      sha256: bigHash,
-      blobKey: cloudBlobKeyForHash(bigHash),
+      sha256: 'deadbeef',
+      blobKey: 'sh/blobs/huge-1',
     }
 
     const orderPortCalls: string[] = []

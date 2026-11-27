@@ -1,5 +1,6 @@
 import {
   cloneManifest,
+  createOpaqueId,
   entriesEqual,
   isManifestValid,
   MAX_CLOUD_OBJECT_BYTES,
@@ -63,15 +64,6 @@ const SYNC_LOCK_NAME = 'sh-cloud-sync'
 const fieldString = (err: unknown, key: 'code' | 'name' | 'message'): string => {
   const value = (err as Record<string, unknown> | null)?.[key]
   return typeof value === 'string' ? value : ''
-}
-
-const generateWorkspaceId = (): string => {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
-  }
-  const bytes = new Uint8Array(16)
-  crypto.getRandomValues(bytes)
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 export const isLockedError = (err: unknown): boolean => {
@@ -165,6 +157,29 @@ const shouldReplaceWorkspace = (
   return accountSwitched
 }
 
+const formatSyncWarning = (
+  oversizedCount: number,
+  uploadSkippedCount: number,
+  driftedCount: number,
+  corruptedCount: number,
+): string | null => {
+  const parts: string[] = []
+  const otherSkipped = uploadSkippedCount - oversizedCount - driftedCount
+  if (oversizedCount > 0) {
+    parts.push(`Skipped ${oversizedCount} file(s) over 100 MB cloud limit`)
+  }
+  if (driftedCount > 0) {
+    parts.push(`Deferred ${driftedCount} modified file(s) during upload`)
+  }
+  if (otherSkipped > 0) {
+    parts.push(`Skipped ${otherSkipped} file(s) during cloud upload`)
+  }
+  if (corruptedCount > 0) {
+    parts.push(`Skipped ${corruptedCount} corrupted remote file(s)`)
+  }
+  return parts.length > 0 ? parts.join('; ') : null
+}
+
 export function createCloudSyncController(
   port: CloudStoragePort,
   local: LocalFsBridge,
@@ -178,6 +193,7 @@ export function createCloudSyncController(
   let pendingAccountSwitch = false
   let dirty = false
   let syncing = false
+  let driftRetryPending = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let unsubscribeAccount: (() => void) | null = null
@@ -230,8 +246,9 @@ export function createCloudSyncController(
     manifest: PersistedManifest,
     paths: Iterable<string>,
     ensureSameAccount: () => void,
-  ): Promise<RemoteFilePayload[]> => {
+  ): Promise<{ downloaded: RemoteFilePayload[]; corruptedPaths: string[] }> => {
     const downloaded: RemoteFilePayload[] = []
+    const corruptedPaths: string[] = []
     for (const path of paths) {
       const entry = manifest.entries[path]
       if (!entry || entry.type !== 'file') continue
@@ -240,11 +257,12 @@ export function createCloudSyncController(
       if (!bytes) continue
       const actualSha = await sha256Hex(bytes)
       if (actualSha !== entry.sha256) {
-        throw new Error(`Remote blob integrity mismatch for ${path}`)
+        corruptedPaths.push(path)
+        continue
       }
       downloaded.push({ path, data: bytes })
     }
-    return downloaded
+    return { downloaded, corruptedPaths }
   }
 
   const runSyncPass = async (): Promise<SyncState> => {
@@ -286,33 +304,36 @@ export function createCloudSyncController(
         if (shouldReplaceWorkspace(localManifest, remote, pendingAccountSwitch)) {
           const targetManifest: PersistedManifest = remote
             ? cloneManifest(remote)
-            : { v: 1, updatedAt: Date.now(), workspaceId: generateWorkspaceId(), entries: {} }
+            : { v: 1, updatedAt: Date.now(), workspaceId: createOpaqueId(), entries: {} }
           const remoteMissingWorkspaceId = !remote || !remote.workspaceId
           if (!targetManifest.workspaceId) {
-            targetManifest.workspaceId = generateWorkspaceId()
+            targetManifest.workspaceId = createOpaqueId()
           }
           if (remoteMissingWorkspaceId) {
             ensureSameAccount()
             await port.writeManifest(targetManifest)
           }
-          const downloaded = await downloadVerifiedFiles(
+          const { downloaded, corruptedPaths } = await downloadVerifiedFiles(
             targetManifest,
             Object.keys(targetManifest.entries),
             ensureSameAccount,
           )
           await local.replaceRemote(targetManifest, downloaded)
           pendingAccountSwitch = false
-          setState({ status: 'synced', error: null })
+          setState({
+            status: 'synced',
+            error: formatSyncWarning(0, 0, 0, corruptedPaths.length),
+          })
           schedulePoll()
           return state
         }
 
         const remoteManifest: PersistedManifest = remote ?? { v: 1, updatedAt: 0, entries: {} }
         const diff = mergeManifests(localManifest, remoteManifest)
-        const workspaceId = remote?.workspaceId ?? localManifest.workspaceId ?? generateWorkspaceId()
+        const workspaceId = remote?.workspaceId ?? localManifest.workspaceId ?? createOpaqueId()
         diff.merged.workspaceId = workspaceId
 
-        const downloaded = await downloadVerifiedFiles(
+        const { downloaded, corruptedPaths } = await downloadVerifiedFiles(
           diff.merged,
           diff.toDownloadBlobs,
           ensureSameAccount,
@@ -320,17 +341,18 @@ export function createCloudSyncController(
 
         const preWriteLocalWorkspaceId = remote?.workspaceId ?? localManifest.workspaceId
         if (diff.toApplyLocally.length > 0) {
-          await local.applyRemote(
-            {
-              ...diff.merged,
-              ...(preWriteLocalWorkspaceId !== undefined ? { workspaceId: preWriteLocalWorkspaceId } : {}),
-            },
-            downloaded,
-          )
+          const preWriteMerged = cloneManifest(diff.merged)
+          if (preWriteLocalWorkspaceId === undefined) {
+            delete preWriteMerged.workspaceId
+          } else {
+            preWriteMerged.workspaceId = preWriteLocalWorkspaceId
+          }
+          await local.applyRemote(preWriteMerged, downloaded)
         }
 
         const skippedPaths: string[] = []
         let oversizedCount = 0
+        let driftedCount = 0
         for (const path of diff.toUpload) {
           const entry = diff.merged.entries[path]
           if (!entry || entry.type !== 'file') continue
@@ -344,6 +366,16 @@ export function createCloudSyncController(
             if (bytes.byteLength > MAX_CLOUD_OBJECT_BYTES) {
               skippedPaths.push(path)
               oversizedCount++
+              continue
+            }
+            const actualSha = await sha256Hex(bytes)
+            if (actualSha !== entry.sha256) {
+              skippedPaths.push(path)
+              driftedCount++
+              if (!driftRetryPending) {
+                driftRetryPending = true
+                dirty = true
+              }
               continue
             }
             ensureSameAccount()
@@ -397,14 +429,10 @@ export function createCloudSyncController(
         }
 
         pendingAccountSwitch = false
-        let warning: string | null = null
-        if (skippedPaths.length > 0) {
-          warning =
-            oversizedCount === skippedPaths.length
-              ? `Skipped ${oversizedCount} file(s) over 100 MB cloud limit`
-              : `Skipped ${skippedPaths.length} file(s) during cloud upload`
-        }
-        setState({ status: 'synced', error: warning })
+        setState({
+          status: 'synced',
+          error: formatSyncWarning(oversizedCount, skippedPaths.length, driftedCount, corruptedPaths.length),
+        })
         schedulePoll()
         return state
       } catch (err) {
@@ -454,6 +482,7 @@ export function createCloudSyncController(
 
     const execute = async (): Promise<SyncState> => {
       syncing = true
+      driftRetryPending = false
       try {
         do {
           dirty = false
@@ -461,6 +490,7 @@ export function createCloudSyncController(
         } while (dirty && !stopped)
         return state
       } finally {
+        driftRetryPending = false
         syncing = false
         inFlightSync = null
       }
@@ -543,6 +573,7 @@ export function createCloudSyncController(
       const ok = await port.login().catch(() => false)
       if (!ok) return
       accountEpoch++
+      pendingAccountSwitch = true
       await refreshAccountName()
       await syncNow()
     },

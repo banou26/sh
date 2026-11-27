@@ -2,7 +2,7 @@ import type { MemoryFs, MemoryFsChange } from 'unkernel/web'
 
 import {
   cloneManifest,
-  cloudBlobKeyForHash,
+  createCloudBlobKey,
   DEFAULT_SEED_TIMESTAMP,
   entriesEqual,
   entryTimestamp,
@@ -13,6 +13,7 @@ import {
   pathDepth,
   sha256Hex,
   type PersistedEntry,
+  type PersistedFileEntry,
   type PersistedManifest,
 } from './manifest.ts'
 import type { ManifestReadResult, WorkspaceBlobStore } from './opfs-store.ts'
@@ -238,6 +239,19 @@ export function createWorkspaceEngine(
       else symlinkEntries.push([path, e])
     }
 
+    const resolvedFiles: Array<{ path: string; entry: PersistedFileEntry; bytes: Uint8Array }> = []
+    for (const [path, f] of fileEntries) {
+      const bytes = await readBytesForFile(path, f)
+      if (!bytes) {
+        if (missingFileBehavior === 'drop-entry') {
+          delete workingEntries[path]
+          memFsStampByPath.delete(path)
+        }
+        continue
+      }
+      resolvedFiles.push({ path, entry: f, bytes })
+    }
+
     let wroteAnything = false
     suppressChangeDepth++
     try {
@@ -263,15 +277,7 @@ export function createWorkspaceEngine(
         wroteAnything = true
       }
 
-      for (const [path, f] of fileEntries) {
-        const bytes = await readBytesForFile(path, f)
-        if (!bytes) {
-          if (missingFileBehavior === 'drop-entry') {
-            delete workingEntries[path]
-            memFsStampByPath.delete(path)
-          }
-          continue
-        }
+      for (const { path, entry: f, bytes } of resolvedFiles) {
         const st = memFs.stat(path)
         if (st && st.type !== 'file') {
           memFsStampByPath.delete(path)
@@ -287,9 +293,6 @@ export function createWorkspaceEngine(
             path,
             stampForNode({ ino: updatedSt.ino ?? -1, version: updatedSt.version ?? 0 }),
           )
-        }
-        if (writeBlobsToOpfs && opfsEnabled) {
-          await withOpfs(`writeBlob ${path}`, () => store.writeBlob(opfsBlobNameForHash(f.sha256), bytes))
         }
         workingEntries[path] = { ...f }
         wroteAnything = true
@@ -313,6 +316,12 @@ export function createWorkspaceEngine(
       restoreDirsDeepestFirst(workingEntries)
     } finally {
       suppressChangeDepth--
+    }
+
+    if (writeBlobsToOpfs && opfsEnabled) {
+      for (const { path, entry: f, bytes } of resolvedFiles) {
+        await withOpfs(`writeBlob ${path}`, () => store.writeBlob(opfsBlobNameForHash(f.sha256), bytes))
+      }
     }
     return wroteAnything
   }
@@ -373,13 +382,11 @@ export function createWorkspaceEngine(
 
         const bytes = memFs.readFile(path)
         const hash = await sha256Hex(bytes)
-        const blobKey = cloudBlobKeyForHash(hash)
         if (prev?.type === 'file' && prev.sha256 === hash) {
           const sameMeta =
             prev.mode === node.mode &&
             prev.size === node.size &&
-            prev.mtimeMs === node.mtimeMs &&
-            prev.blobKey === blobKey
+            prev.mtimeMs === node.mtimeMs
           tabEntries[path] = sameMeta
             ? prev
             : {
@@ -389,7 +396,7 @@ export function createWorkspaceEngine(
                 mtimeMs: node.mtimeMs,
                 updatedAt: now,
                 sha256: hash,
-                blobKey,
+                blobKey: prev.blobKey,
               }
           if (!sameMeta) localChanged = true
         } else {
@@ -401,7 +408,7 @@ export function createWorkspaceEngine(
             mtimeMs: node.mtimeMs,
             updatedAt: now,
             sha256: hash,
-            blobKey,
+            blobKey: createCloudBlobKey(),
           }
           localChanged = true
         }
@@ -562,7 +569,7 @@ export function createWorkspaceEngine(
             mtimeMs: DEFAULT_SEED_TIMESTAMP,
             updatedAt: DEFAULT_SEED_TIMESTAMP,
             sha256: hash,
-            blobKey: cloudBlobKeyForHash(hash),
+            blobKey: createCloudBlobKey(),
           }
 
           suppressChangeDepth++
@@ -750,7 +757,14 @@ export function createWorkspaceEngine(
           entries: workingEntries,
         }
 
-        await writeManifestToOpfsAndGc('replaceRemote', prevEntries)
+        const disk = opfsEnabled
+          ? await withOpfs('readManifest before replaceRemote', () => store.readManifest())
+          : undefined
+        if (disk?.kind === 'ok') {
+          Object.assign(prevEntries, disk.manifest.entries)
+        }
+
+        await writeManifestToOpfsAndGc('replaceRemote', prevEntries, disk)
 
         manifestRevision++
         opts.onChanged?.({ type: 'write', path: '/' })
