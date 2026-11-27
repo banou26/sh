@@ -1,8 +1,9 @@
+import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { chromium } from '/home/banou/dev/drive/node_modules/playwright/index.mjs'
+import { chromium } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const useXvfb = process.argv.includes('--xvfb')
@@ -57,8 +58,11 @@ try {
     ? ['--mute-audio', '--ozone-platform=x11']
     : ['--mute-audio', '--ozone-platform=headless', '--headless=new']
 
+  const nixChrome = '/etc/profiles/per-user/banou/bin/google-chrome-stable'
+  const executablePath = process.env.SH_CHROME || (existsSync(nixChrome) ? nixChrome : undefined)
+
   browser = await chromium.launch({
-    executablePath: '/etc/profiles/per-user/banou/bin/google-chrome-stable',
+    ...(executablePath ? { executablePath } : {}),
     headless: !useXvfb,
     args: chromeArgs,
   })
