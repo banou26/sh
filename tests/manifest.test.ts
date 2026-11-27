@@ -1,39 +1,53 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  cloudBlobKeyForPath,
+  cloneManifest,
+  cloudBlobKeyForHash,
+  isManifestValid,
   mergeManifests,
   normalizePath,
-  opfsBlobName,
+  opfsBlobNameForHash,
+  sha256Hex,
   TOMBSTONE_TTL_MS,
   type PersistedManifest,
 } from '../src/manifest.ts'
 
-describe('normalizePath and cloudBlobKeyForPath', () => {
+describe('normalizePath and content-addressed blob keys', () => {
   it('normalizes slashes and rejects parent traversal', () => {
     expect(normalizePath('')).toBe('/')
     expect(normalizePath('///a/./b/')).toBe('/a/b')
     expect(() => normalizePath('/a/../b')).toThrow('Invalid path')
   })
 
-  it('derives readable cloud keys and falls back on platform limits', async () => {
-    const sshPath = '/.ssh/id_ed25519'
-    expect(cloudBlobKeyForPath(sshPath, await opfsBlobName(sshPath))).toBe('sh/files/.ssh/id_ed25519')
+  it('derives content-addressed keys without leaking file paths', async () => {
+    const hash = await sha256Hex(new TextEncoder().encode('PRIVATE-KEY'))
+    expect(opfsBlobNameForHash(hash)).toBe(hash)
+    expect(cloudBlobKeyForHash(hash)).toBe(`sh/blobs/${hash}`)
+    expect(cloudBlobKeyForHash(hash)).not.toContain('id_ed25519')
+    expect(() => cloudBlobKeyForHash('../escape')).toThrow('Invalid content hash')
+    expect(() => cloudBlobKeyForHash('')).toThrow('Invalid content hash')
+  })
 
-    const nestedFkn = '/.fkn/token'
-    expect(cloudBlobKeyForPath(nestedFkn, await opfsBlobName(nestedFkn))).toBe('sh/files/.fkn/token')
+  it('validates and preserves workspaceId across clone and merge', () => {
+    expect(
+      isManifestValid({
+        v: 1,
+        updatedAt: 10,
+        workspaceId: 'ws-1',
+        entries: {},
+      }),
+    ).toBe(true)
+    expect(
+      isManifestValid({
+        v: 1,
+        updatedAt: 10,
+        workspaceId: '',
+        entries: {},
+      }),
+    ).toBe(false)
 
-    const longPath = `/${'a'.repeat(950)}`
-    const longHash = await opfsBlobName(longPath)
-    expect(cloudBlobKeyForPath(longPath, longHash)).toBe(`sh/blobs/${longHash}`)
-
-    const deepPath = `/${Array.from({ length: 65 }, (_, i) => `d${i}`).join('/')}`
-    const deepHash = await opfsBlobName(deepPath)
-    expect(cloudBlobKeyForPath(deepPath, deepHash)).toBe(`sh/blobs/${deepHash}`)
-
-    const ctrlPath = '/bad\u0007name'
-    const ctrlHash = await opfsBlobName(ctrlPath)
-    expect(cloudBlobKeyForPath(ctrlPath, ctrlHash)).toBe(`sh/blobs/${ctrlHash}`)
+    const cloned = cloneManifest({ v: 1, updatedAt: 10, workspaceId: 'ws-a', entries: {} })
+    expect(cloned.workspaceId).toBe('ws-a')
   })
 })
 
@@ -42,6 +56,7 @@ describe('mergeManifests', () => {
     const local: PersistedManifest = {
       v: 1,
       updatedAt: 200,
+      workspaceId: 'ws-1',
       entries: {
         '/id_ed25519': {
           type: 'file',
@@ -50,7 +65,7 @@ describe('mergeManifests', () => {
           mtimeMs: 100,
           updatedAt: 200,
           sha256: 'abc123',
-          blobKey: 'sh/files/id_ed25519',
+          blobKey: cloudBlobKeyForHash('abc123'),
         },
         '/remote-newer.txt': {
           type: 'file',
@@ -59,7 +74,7 @@ describe('mergeManifests', () => {
           mtimeMs: 50,
           updatedAt: 50,
           sha256: 'old',
-          blobKey: 'sh/files/remote-newer.txt',
+          blobKey: cloudBlobKeyForHash('old'),
         },
       },
     }
@@ -67,6 +82,7 @@ describe('mergeManifests', () => {
     const remote: PersistedManifest = {
       v: 1,
       updatedAt: 150,
+      workspaceId: 'ws-1',
       entries: {
         '/id_ed25519': {
           type: 'file',
@@ -75,7 +91,7 @@ describe('mergeManifests', () => {
           mtimeMs: 100,
           updatedAt: 100,
           sha256: 'abc123',
-          blobKey: 'sh/files/id_ed25519',
+          blobKey: cloudBlobKeyForHash('abc123'),
         },
         '/remote-newer.txt': {
           type: 'file',
@@ -84,12 +100,13 @@ describe('mergeManifests', () => {
           mtimeMs: 150,
           updatedAt: 150,
           sha256: 'new',
-          blobKey: 'sh/files/remote-newer.txt',
+          blobKey: cloudBlobKeyForHash('new'),
         },
       },
     }
 
     const res = mergeManifests(local, remote, 1000)
+    expect(res.merged.workspaceId).toBe('ws-1')
     expect(res.merged.entries['/id_ed25519']).toMatchObject({ mode: 0o600, updatedAt: 200 })
     expect(res.toUpload).toEqual([])
     expect(res.remoteDirty).toBe(true)
@@ -107,7 +124,7 @@ describe('mergeManifests', () => {
           mtimeMs: 500,
           updatedAt: 500,
           sha256: 'aaa',
-          blobKey: 'sh/files/tie',
+          blobKey: cloudBlobKeyForHash('aaa'),
         },
       },
     }
@@ -122,7 +139,7 @@ describe('mergeManifests', () => {
           mtimeMs: 500,
           updatedAt: 500,
           sha256: 'bbb',
-          blobKey: 'sh/files/tie',
+          blobKey: cloudBlobKeyForHash('bbb'),
         },
       },
     }
@@ -131,12 +148,22 @@ describe('mergeManifests', () => {
     expect(ab.merged.entries['/tie']).toEqual(ba.merged.entries['/tie'])
   })
 
-  it('propagates tombstones, schedules obsolete blob cleanup, and allows later resurrection', () => {
+  it('propagates tombstones, retains shared content-addressed blobs, and allows resurrection', () => {
     const local: PersistedManifest = {
       v: 1,
       updatedAt: 200,
       entries: {
         '/secret': { type: 'deleted', deletedAt: 200 },
+        '/copy': {
+          type: 'file',
+          mode: 0o644,
+          size: 6,
+          mtimeMs: 100,
+          updatedAt: 100,
+          sha256: 'sharedhash',
+          blobKey: cloudBlobKeyForHash('sharedhash'),
+        },
+        '/removed-dup': { type: 'deleted', deletedAt: 250 },
         '/recreated': {
           type: 'file',
           mode: 0o600,
@@ -144,7 +171,7 @@ describe('mergeManifests', () => {
           mtimeMs: 300,
           updatedAt: 300,
           sha256: 'fresh',
-          blobKey: 'sh/files/recreated',
+          blobKey: cloudBlobKeyForHash('fresh'),
         },
       },
     }
@@ -159,7 +186,25 @@ describe('mergeManifests', () => {
           mtimeMs: 100,
           updatedAt: 100,
           sha256: 'oldsec',
-          blobKey: 'sh/files/secret',
+          blobKey: cloudBlobKeyForHash('oldsec'),
+        },
+        '/copy': {
+          type: 'file',
+          mode: 0o644,
+          size: 6,
+          mtimeMs: 100,
+          updatedAt: 100,
+          sha256: 'sharedhash',
+          blobKey: cloudBlobKeyForHash('sharedhash'),
+        },
+        '/removed-dup': {
+          type: 'file',
+          mode: 0o644,
+          size: 6,
+          mtimeMs: 100,
+          updatedAt: 100,
+          sha256: 'sharedhash',
+          blobKey: cloudBlobKeyForHash('sharedhash'),
         },
         '/recreated': { type: 'deleted', deletedAt: 150 },
       },
@@ -167,7 +212,7 @@ describe('mergeManifests', () => {
 
     const res = mergeManifests(local, remote, 1000)
     expect(res.merged.entries['/secret']).toEqual({ type: 'deleted', deletedAt: 200 })
-    expect(res.toDeleteRemoteBlobs).toEqual(['sh/files/secret'])
+    expect(res.toDeleteRemoteBlobs).toEqual([cloudBlobKeyForHash('oldsec')])
     expect(res.merged.entries['/recreated']).toMatchObject({ type: 'file', sha256: 'fresh' })
     expect(res.toUpload).toEqual(['/recreated'])
   })
@@ -187,7 +232,7 @@ describe('mergeManifests', () => {
           mtimeMs: 100,
           updatedAt: 100,
           sha256: 'c1',
-          blobKey: 'sh/files/collide',
+          blobKey: cloudBlobKeyForHash('c1'),
         },
         '/expired': { type: 'deleted', deletedAt: 100 },
       },
@@ -203,7 +248,7 @@ describe('mergeManifests', () => {
           mtimeMs: 400,
           updatedAt: 400,
           sha256: 'c2',
-          blobKey: 'sh/files/collide/child.txt',
+          blobKey: cloudBlobKeyForHash('c2'),
         },
       },
     }
@@ -236,7 +281,7 @@ describe('mergeManifests', () => {
           mtimeMs: t0 + 10,
           updatedAt: t0 + 10,
           sha256: 'hh',
-          blobKey: 'sh/files/sub/new.txt',
+          blobKey: cloudBlobKeyForHash('hh'),
         },
       },
     }

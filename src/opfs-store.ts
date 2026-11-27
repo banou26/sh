@@ -2,7 +2,10 @@ import { isManifestValid, type PersistedManifest } from './manifest.ts'
 
 const ROOT_DIR = 'sh-v1'
 const BLOBS_DIR = 'blobs'
-const META_FILE = 'meta.json'
+const SLOT_A = 'meta-a.json'
+const SLOT_B = 'meta-b.json'
+const LEGACY_META_FILE = 'meta.json'
+const OPFS_LOCK_NAME = 'sh-opfs-v1'
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
@@ -11,12 +14,71 @@ type SyncHandleCapable = FileSystemFileHandle & {
   createSyncAccessHandle?: () => Promise<FileSystemSyncAccessHandle>
 }
 
-export class OpfsStore {
-  #chain: Promise<unknown> = Promise.resolve()
+export type ManifestReadResult =
+  | { kind: 'empty' }
+  | { kind: 'ok'; manifest: PersistedManifest; gen: number }
+  | { kind: 'corrupt' }
 
-  #enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#chain.then(fn, fn)
-    this.#chain = next.then(
+export interface WorkspaceBlobStore {
+  available(): Promise<boolean>
+  withLock<T>(fn: () => Promise<T>): Promise<T>
+  readManifest(): Promise<ManifestReadResult>
+  writeManifest(manifest: PersistedManifest, gen: number): Promise<void>
+  readBlob(blobName: string): Promise<Uint8Array | null>
+  writeBlob(blobName: string, data: Uint8Array): Promise<void>
+  deleteBlob(blobName: string): Promise<void>
+}
+
+type StoredSlot = {
+  v: 1
+  gen: number
+  manifest: PersistedManifest
+}
+
+const isSlotValid = (raw: unknown): raw is StoredSlot => {
+  if (!raw || typeof raw !== 'object') return false
+  const s = raw as Record<string, unknown>
+  return (
+    s.v === 1 &&
+    typeof s.gen === 'number' &&
+    Number.isInteger(s.gen) &&
+    s.gen >= 1 &&
+    isManifestValid(s.manifest)
+  )
+}
+
+export class OpfsStore implements WorkspaceBlobStore {
+  #ioChain: Promise<unknown> = Promise.resolve()
+  #lockChain: Promise<unknown> = Promise.resolve()
+
+  #enqueueIo<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#ioChain.then(fn, fn)
+    this.#ioChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined
+      if (locks && typeof locks.request === 'function') {
+        let entered = false
+        try {
+          return await locks.request(OPFS_LOCK_NAME, async () => {
+            entered = true
+            return await fn()
+          })
+        } catch (err) {
+          if (!entered) return await fn()
+          throw err
+        }
+      }
+      return await fn()
+    }
+    const next = this.#lockChain.then(run, run)
+    this.#lockChain = next.then(
       () => undefined,
       () => undefined,
     )
@@ -75,37 +137,65 @@ export class OpfsStore {
     }
   }
 
-  readManifest(): Promise<PersistedManifest | null> {
-    return this.#enqueue(async () => {
+  readManifest(): Promise<ManifestReadResult> {
+    return this.#enqueueIo(async () => {
       let root: FileSystemDirectoryHandle
       try {
         const dirs = await this.#dirs(false)
         root = dirs.root
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'NotFoundError') return null
+        if (err instanceof DOMException && err.name === 'NotFoundError') return { kind: 'empty' }
         throw err
       }
-      const bytes = await this.#readFileBytes(root, META_FILE)
-      if (!bytes) return null
+
+      const [bytesA, bytesB] = await Promise.all([
+        this.#readFileBytes(root, SLOT_A),
+        this.#readFileBytes(root, SLOT_B),
+      ])
+
+      const parsedSlots: StoredSlot[] = []
+      for (const rawBytes of [bytesA, bytesB]) {
+        if (!rawBytes) continue
+        try {
+          const parsed: unknown = JSON.parse(textDecoder.decode(rawBytes))
+          if (isSlotValid(parsed)) {
+            parsedSlots.push(parsed)
+          }
+        } catch {}
+      }
+
+      if (parsedSlots.length > 0) {
+        parsedSlots.sort((a, b) => b.gen - a.gen)
+        return { kind: 'ok', manifest: parsedSlots[0].manifest, gen: parsedSlots[0].gen }
+      }
+
+      if (bytesA !== null || bytesB !== null) {
+        return { kind: 'corrupt' }
+      }
+
+      const bytesLegacy = await this.#readFileBytes(root, LEGACY_META_FILE)
+      if (!bytesLegacy) return { kind: 'empty' }
       try {
-        const parsed: unknown = JSON.parse(textDecoder.decode(bytes))
-        return isManifestValid(parsed) ? parsed : null
+        const parsed: unknown = JSON.parse(textDecoder.decode(bytesLegacy))
+        return isManifestValid(parsed) ? { kind: 'ok', manifest: parsed, gen: 0 } : { kind: 'corrupt' }
       } catch {
-        return null
+        return { kind: 'corrupt' }
       }
     })
   }
 
-  writeManifest(manifest: PersistedManifest): Promise<void> {
-    return this.#enqueue(async () => {
+  writeManifest(manifest: PersistedManifest, gen: number): Promise<void> {
+    return this.#enqueueIo(async () => {
       const { root } = await this.#dirs(true)
-      const handle = (await root.getFileHandle(META_FILE, { create: true })) as SyncHandleCapable
-      await this.#writeFileBytes(handle, textEncoder.encode(JSON.stringify(manifest)))
+      const slotName = gen % 2 === 1 ? SLOT_A : SLOT_B
+      const slot: StoredSlot = { v: 1, gen, manifest }
+      const handle = (await root.getFileHandle(slotName, { create: true })) as SyncHandleCapable
+      await this.#writeFileBytes(handle, textEncoder.encode(JSON.stringify(slot)))
     })
   }
 
   readBlob(blobName: string): Promise<Uint8Array | null> {
-    return this.#enqueue(async () => {
+    return this.#enqueueIo(async () => {
       try {
         const { blobs } = await this.#dirs(false)
         return await this.#readFileBytes(blobs, blobName)
@@ -117,7 +207,7 @@ export class OpfsStore {
   }
 
   writeBlob(blobName: string, data: Uint8Array): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#enqueueIo(async () => {
       const { blobs } = await this.#dirs(true)
       const handle = (await blobs.getFileHandle(blobName, { create: true })) as SyncHandleCapable
       await this.#writeFileBytes(handle, data)
@@ -125,7 +215,7 @@ export class OpfsStore {
   }
 
   deleteBlob(blobName: string): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#enqueueIo(async () => {
       try {
         const { blobs } = await this.#dirs(false)
         await blobs.removeEntry(blobName)

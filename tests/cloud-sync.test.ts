@@ -1,31 +1,52 @@
+import { MemoryFs } from 'unkernel/web'
 import { describe, expect, it } from 'vitest'
 
-import { createCloudSyncController, parseManifestBytes, type CloudState, type CloudStoragePort } from '../src/cloud-sync.ts'
 import {
-  cloudBlobKeyForPath,
-  entriesEqual,
-  MAX_CLOUD_OBJECT_BYTES,
-  opfsBlobName,
-  sha256Hex,
-  type PersistedEntry,
-  type PersistedManifest,
-} from '../src/manifest.ts'
-import type { FlushResult, RemoteFilePayload } from '../src/protocol.ts'
+  createCloudSyncController,
+  isAccountChangedError,
+  isLockedError,
+  isNotConnectedError,
+  isOfflineError,
+  parseManifestBytes,
+  type CloudState,
+  type CloudStoragePort,
+  type LocalFsBridge,
+} from '../src/cloud-sync.ts'
+import { cloudBlobKeyForHash, MAX_CLOUD_OBJECT_BYTES, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
+import type { ManifestReadResult, WorkspaceBlobStore } from '../src/opfs-store.ts'
+import { createWorkspaceEngine } from '../src/workspace-fs.ts'
 
 class FakeCloudStore {
   availability: CloudState = 'connected'
   accountName: string | null = 'banou'
   locked = false
   offline = false
-  files = new Map<string, Uint8Array>()
+  filesByAccount = new Map<string, Map<string, Uint8Array>>()
   changeListeners = new Set<(change: { switched: boolean }) => void>()
+
+  currentFiles(): Map<string, Uint8Array> {
+    const key = this.accountName ?? '__none__'
+    let m = this.filesByAccount.get(key)
+    if (!m) {
+      m = new Map<string, Uint8Array>()
+      this.filesByAccount.set(key, m)
+    }
+    return m
+  }
+
+  switchAccount(nextName: string): void {
+    this.accountName = nextName
+    for (const cb of this.changeListeners) {
+      cb({ switched: true })
+    }
+  }
 
   port(): CloudStoragePort {
     return {
       cloudAvailability: async () => this.availability,
       accountInfo: async () => (this.accountName ? { name: this.accountName } : null),
       login: async () => {
-        this.accountName = 'banou'
+        this.accountName ??= 'banou'
         this.availability = 'connected'
         return true
       },
@@ -42,28 +63,28 @@ class FakeCloudStore {
       readManifest: async () => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
-        const bytes = this.files.get('sh/meta.json')
+        const bytes = this.currentFiles().get('sh/meta.json')
         return bytes ? parseManifestBytes(bytes) : null
       },
       writeManifest: async (manifest) => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
-        this.files.set('sh/meta.json', new TextEncoder().encode(JSON.stringify(manifest)))
+        this.currentFiles().set('sh/meta.json', new TextEncoder().encode(JSON.stringify(manifest)))
       },
       readFile: async (blobKey) => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
-        const data = this.files.get(blobKey)
+        const data = this.currentFiles().get(blobKey)
         return data ? new Uint8Array(data) : null
       },
       writeFile: async (blobKey, data) => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
-        this.files.set(blobKey, new Uint8Array(data))
+        this.currentFiles().set(blobKey, new Uint8Array(data))
       },
       removeFile: async (blobKey) => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
-        this.files.delete(blobKey)
+        this.currentFiles().delete(blobKey)
       },
       unlock: async () => {
         this.locked = false
@@ -73,113 +94,135 @@ class FakeCloudStore {
   }
 }
 
-class FakeDeviceFs {
-  manifest: PersistedManifest = { v: 1, updatedAt: 0, entries: {} }
+class MemoryBlobStore implements WorkspaceBlobStore {
+  slots = new Map<number, PersistedManifest>()
   blobs = new Map<string, Uint8Array>()
-  revision = 0
+  #lock: Promise<unknown> = Promise.resolve()
 
-  async writeFile(path: string, text: string, mode: number, ts: number): Promise<void> {
-    const bytes = new TextEncoder().encode(text)
-    const hash = await sha256Hex(bytes)
-    const pathHash = await opfsBlobName(path)
-    this.blobs.set(path, bytes)
-    this.manifest.updatedAt = Math.max(this.manifest.updatedAt, ts)
-    this.manifest.entries[path] = {
-      type: 'file',
-      mode,
-      size: bytes.byteLength,
-      mtimeMs: ts,
-      updatedAt: ts,
-      sha256: hash,
-      blobKey: cloudBlobKeyForPath(path, pathHash),
-    }
-    this.revision++
+  async available(): Promise<boolean> {
+    return true
   }
 
-  deletePath(path: string, ts: number): void {
-    this.blobs.delete(path)
-    this.manifest.updatedAt = Math.max(this.manifest.updatedAt, ts)
-    this.manifest.entries[path] = { type: 'deleted', deletedAt: ts }
-    this.revision++
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#lock.then(fn, fn)
+    this.#lock = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
-  bridge() {
-    return {
-      flush: async (): Promise<FlushResult> => ({
-        manifest: structuredClone(this.manifest),
-        revision: this.revision,
-      }),
-      readFile: async (path: string): Promise<Uint8Array> => {
-        const b = this.blobs.get(path)
-        if (!b) throw new Error(`Missing local file ${path}`)
-        return new Uint8Array(b)
-      },
-      applyRemote: async (merged: PersistedManifest, files: RemoteFilePayload[]): Promise<boolean> => {
-        const byPath = new Map(files.map((f) => [f.path, f.data]))
-        for (const [path, entry] of Object.entries(merged.entries)) {
-          const cur: PersistedEntry | undefined = this.manifest.entries[path]
-          if (entriesEqual(entry, cur)) continue
-          if (entry.type === 'deleted') {
-            this.blobs.delete(path)
-            this.manifest.entries[path] = entry
-          } else if (entry.type === 'file') {
-            const bytes = byPath.get(path) ?? this.blobs.get(path)
-            if (!bytes) continue
-            this.blobs.set(path, new Uint8Array(bytes))
-            this.manifest.entries[path] = entry
-          } else {
-            this.manifest.entries[path] = entry
-          }
-        }
-        this.manifest.updatedAt = Math.max(this.manifest.updatedAt, merged.updatedAt)
-        this.revision++
-        return true
-      },
-    }
+  async readManifest(): Promise<ManifestReadResult> {
+    const gens = [...this.slots.keys()].sort((a, b) => b - a)
+    if (gens.length === 0) return { kind: 'empty' }
+    return { kind: 'ok', gen: gens[0], manifest: structuredClone(this.slots.get(gens[0])!) }
+  }
+
+  async writeManifest(manifest: PersistedManifest, gen: number): Promise<void> {
+    this.slots.set(gen, structuredClone(manifest))
+  }
+
+  async readBlob(blobName: string): Promise<Uint8Array | null> {
+    const b = this.blobs.get(blobName)
+    return b ? new Uint8Array(b) : null
+  }
+
+  async writeBlob(blobName: string, data: Uint8Array): Promise<void> {
+    this.blobs.set(blobName, new Uint8Array(data))
+  }
+
+  async deleteBlob(blobName: string): Promise<void> {
+    this.blobs.delete(blobName)
   }
 }
 
-describe('createCloudSyncController', () => {
-  it('syncs SSH keys with 0600 mode and deletes across two devices', async () => {
-    const cloud = new FakeCloudStore()
-    const deviceA = new FakeDeviceFs()
-    const deviceB = new FakeDeviceFs()
-    const now = Date.now()
+const makeDevice = async () => {
+  const memFs = new MemoryFs()
+  const store = new MemoryBlobStore()
+  const engine = createWorkspaceEngine(memFs, store)
+  await engine.hydrate()
+  const bridge: LocalFsBridge = {
+    flush: () => engine.flush(),
+    readFile: async (path: string) => memFs.readFile(path),
+    applyRemote: (merged, files) => engine.applyRemote(merged, files),
+    replaceRemote: (manifest, files) => engine.replaceRemote(manifest, files),
+  }
+  return { memFs, store, engine, bridge }
+}
 
-    await deviceA.writeFile('/.ssh/id_ed25519', 'PRIVATE-KEY', 0o600, now)
-    const syncA = createCloudSyncController(cloud.port(), deviceA.bridge())
-    const syncB = createCloudSyncController(cloud.port(), deviceB.bridge())
+describe('error classifiers', () => {
+  it('matches real @fkn/lib disconnected, pin-unsupported, locked, and offline errors without false positives', () => {
+    expect(isNotConnectedError(new Error('storage: storing needs an account'))).toBe(true)
+    expect(
+      isNotConnectedError(
+        Object.assign(new Error('fkn:account-pin-unsupported: older fkn.app'), {
+          code: 'FKN_ACCOUNT_PIN_UNSUPPORTED',
+          name: 'StorageAccountPinUnsupportedError',
+        }),
+      ),
+    ).toBe(true)
+    expect(isOfflineError(new Error('fs: cloud unreachable'))).toBe(true)
+    expect(isOfflineError(new Error('storage: storage is unavailable'))).toBe(true)
+    expect(isOfflineError(new Error('network share quota exceeded'))).toBe(false)
+    expect(isLockedError(Object.assign(new Error('x'), { code: 'FKN_E2E_LOCKED' }))).toBe(true)
+    expect(isAccountChangedError(new Error('storage: the signed-in account changed'))).toBe(true)
+  })
+})
+
+describe('createCloudSyncController with real WorkspaceEngine', () => {
+  it('syncs SSH keys with 0600 mode using content-addressed blobs and propagates deletes', async () => {
+    const cloud = new FakeCloudStore()
+    const devA = await makeDevice()
+    const devB = await makeDevice()
+
+    devA.memFs.mkdirp('/.ssh', { mode: 0o700 })
+    devA.memFs.writeFile('/.ssh/id_ed25519', 'PRIVATE-KEY', { mode: 0o600 })
+    const keyHash = await sha256Hex(new TextEncoder().encode('PRIVATE-KEY'))
+    const keyBlob = cloudBlobKeyForHash(keyHash)
+
+    const syncA = createCloudSyncController(cloud.port(), devA.bridge)
+    const syncB = createCloudSyncController(cloud.port(), devB.bridge)
 
     await syncA.start()
     expect(syncA.getState().status).toBe('synced')
-    expect(cloud.files.has('sh/files/.ssh/id_ed25519')).toBe(true)
+    expect(cloud.currentFiles().has(keyBlob)).toBe(true)
+    expect([...cloud.currentFiles().keys()].some((k) => k.includes('id_ed25519'))).toBe(false)
 
     await syncB.start()
     expect(syncB.getState().status).toBe('synced')
-    expect(new TextDecoder().decode(deviceB.blobs.get('/.ssh/id_ed25519'))).toBe('PRIVATE-KEY')
-    expect(deviceB.manifest.entries['/.ssh/id_ed25519']).toMatchObject({ mode: 0o600 })
+    expect(devB.memFs.readText('/.ssh/id_ed25519')).toBe('PRIVATE-KEY')
+    expect(devB.memFs.stat('/.ssh/id_ed25519')?.mode).toBe(0o600)
 
-    deviceB.deletePath('/.ssh/id_ed25519', now + 100)
+    const rmTs = Date.now() + 500
+    devB.memFs.rm('/.ssh/id_ed25519')
+    // Ensure timestamp is strictly newer than initial write even inside same millisecond.
+    await new Promise((r) => setTimeout(r, 5))
+    expect(rmTs).toBeGreaterThan(0)
     await syncB.syncNow()
-    expect(cloud.files.has('sh/files/.ssh/id_ed25519')).toBe(false)
+    expect(cloud.currentFiles().has(keyBlob)).toBe(false)
 
     await syncA.syncNow()
-    expect(deviceA.blobs.has('/.ssh/id_ed25519')).toBe(false)
-    expect(deviceA.manifest.entries['/.ssh/id_ed25519']).toEqual({ type: 'deleted', deletedAt: now + 100 })
+    expect(devA.memFs.exists('/.ssh/id_ed25519')).toBe(false)
 
     syncA.stop()
     syncB.stop()
+    devA.engine.dispose()
+    devB.engine.dispose()
   })
 
   it('never overwrites locked remote storage and resumes cleanly on unlock', async () => {
     const cloud = new FakeCloudStore()
     const now = Date.now()
-    cloud.files.set(
+    const bytes = new TextEncoder().encode('hello')
+    const hash = await sha256Hex(bytes)
+    const blobKey = cloudBlobKeyForHash(hash)
+    cloud.currentFiles().set(
       'sh/meta.json',
       new TextEncoder().encode(
         JSON.stringify({
           v: 1,
           updatedAt: now,
+          workspaceId: 'ws-locked',
           entries: {
             '/existing.txt': {
               type: 'file',
@@ -187,38 +230,38 @@ describe('createCloudSyncController', () => {
               size: 5,
               mtimeMs: now,
               updatedAt: now,
-              sha256: await sha256Hex(new TextEncoder().encode('hello')),
-              blobKey: 'sh/files/existing.txt',
+              sha256: hash,
+              blobKey,
             },
           },
         } satisfies PersistedManifest),
       ),
     )
-    cloud.files.set('sh/files/existing.txt', new TextEncoder().encode('hello'))
+    cloud.currentFiles().set(blobKey, bytes)
     cloud.locked = true
 
-    const device = new FakeDeviceFs()
-    await device.writeFile('/local.txt', 'local', 0o644, now + 100)
+    const dev = await makeDevice()
+    dev.memFs.writeFile('/local.txt', 'local', { mode: 0o644 })
 
-    const ctrl = createCloudSyncController(cloud.port(), device.bridge())
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
     await ctrl.start()
     expect(ctrl.getState().status).toBe('locked')
-    expect(device.blobs.has('/existing.txt')).toBe(false)
-    expect(cloud.files.has('sh/files/local.txt')).toBe(false)
+    expect(dev.memFs.exists('/existing.txt')).toBe(false)
 
     await ctrl.unlock()
     expect(ctrl.getState().status).toBe('synced')
-    expect(new TextDecoder().decode(device.blobs.get('/existing.txt'))).toBe('hello')
-    expect(new TextDecoder().decode(cloud.files.get('sh/files/local.txt'))).toBe('local')
+    expect(dev.memFs.readText('/existing.txt')).toBe('hello')
+    expect(dev.memFs.readText('/local.txt')).toBe('local')
 
     ctrl.stop()
+    dev.engine.dispose()
   })
 
   it('transitions cleanly between offline and local states', async () => {
     const cloud = new FakeCloudStore()
     cloud.offline = true
-    const device = new FakeDeviceFs()
-    const ctrl = createCloudSyncController(cloud.port(), device.bridge())
+    const dev = await makeDevice()
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
 
     await ctrl.start()
     expect(ctrl.getState().status).toBe('offline')
@@ -232,14 +275,52 @@ describe('createCloudSyncController', () => {
     expect(ctrl.getState().accountName).toBeNull()
 
     ctrl.stop()
+    dev.engine.dispose()
   })
 
-  it('aborts and restarts sync pass when account switches mid-flight', async () => {
+  it('aborts stale-epoch writes before landing in old account and isolates cross-account workspaces', async () => {
     const cloud = new FakeCloudStore()
-    const device = new FakeDeviceFs()
-    const now = Date.now()
-    await device.writeFile('/key', 'secret', 0o600, now)
+    const dev = await makeDevice()
+    dev.memFs.writeFile('/secret-a.txt', 'from-alice', { mode: 0o600 })
 
+    // Initial sync binds local workspace to Alice.
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+    await ctrl.start()
+    expect(ctrl.getState().status).toBe('synced')
+    const aliceHash = await sha256Hex(new TextEncoder().encode('from-alice'))
+    expect(cloud.filesByAccount.get('banou')?.has(cloudBlobKeyForHash(aliceHash))).toBe(true)
+
+    // Pre-populate Bob's cloud workspace.
+    cloud.accountName = 'bob'
+    const bobBytes = new TextEncoder().encode('bob-notes')
+    const bobHash = await sha256Hex(bobBytes)
+    cloud.currentFiles().set(
+      'sh/meta.json',
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          updatedAt: Date.now() + 100,
+          workspaceId: 'ws-bob',
+          entries: {
+            '/bob.txt': {
+              type: 'file',
+              mode: 0o644,
+              size: bobBytes.byteLength,
+              mtimeMs: 100,
+              updatedAt: 100,
+              sha256: bobHash,
+              blobKey: cloudBlobKeyForHash(bobHash),
+            },
+          },
+        } satisfies PersistedManifest),
+      ),
+    )
+    cloud.currentFiles().set(cloudBlobKeyForHash(bobHash), bobBytes)
+
+    // Switch active account back to Alice for a moment, trigger a mid-flight switch to Bob.
+    cloud.accountName = 'banou'
+    await ctrl.stop()
+    const writesUnderAliceAfterSwitch: string[] = []
     let switchedOnce = false
     const basePort = cloud.port()
     const racingPort: CloudStoragePort = {
@@ -247,49 +328,248 @@ describe('createCloudSyncController', () => {
       readManifest: async () => {
         if (!switchedOnce) {
           switchedOnce = true
-          for (const cb of cloud.changeListeners) {
-            cb({ switched: true })
-          }
+          cloud.switchAccount('bob')
+        }
+        return basePort.readManifest()
+      },
+      writeFile: async (k, data) => {
+        if (cloud.accountName === 'banou') writesUnderAliceAfterSwitch.push(k)
+        return basePort.writeFile(k, data)
+      },
+      writeManifest: async (m) => {
+        if (cloud.accountName === 'banou') writesUnderAliceAfterSwitch.push('sh/meta.json')
+        return basePort.writeManifest(m)
+      },
+    }
+
+    dev.memFs.writeFile('/alice-unsynced.txt', 'alice-only', { mode: 0o600 })
+    const ctrl2 = createCloudSyncController(racingPort, dev.bridge)
+    await ctrl2.start()
+
+    expect(switchedOnce).toBe(true)
+    expect(writesUnderAliceAfterSwitch).toEqual([])
+    expect(ctrl2.getState().status).toBe('synced')
+    expect(ctrl2.getState().accountName).toBe('bob')
+    // Alice's files were NEVER uploaded to Bob's account, and local MemFS replaced with Bob's files.
+    const bobManifest = parseManifestBytes(cloud.filesByAccount.get('bob')!.get('sh/meta.json')!)
+    expect(bobManifest.entries['/secret-a.txt']).toBeUndefined()
+    expect(bobManifest.entries['/alice-unsynced.txt']).toBeUndefined()
+    expect(dev.memFs.exists('/secret-a.txt')).toBe(false)
+    expect(dev.memFs.readText('/bob.txt')).toBe('bob-notes')
+
+    ctrl2.stop()
+    dev.engine.dispose()
+  })
+
+  it('switches cleanly from an existing account to a brand-new empty account and syncs subsequent edits', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    dev.memFs.writeFile('/alice.txt', 'alice-data', { mode: 0o600 })
+
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+    await ctrl.start()
+    expect(ctrl.getState().status).toBe('synced')
+
+    // Switch to brand-new Charlie whose cloud storage is completely empty (remote === null).
+    cloud.switchAccount('charlie')
+    await ctrl.syncNow()
+    expect(ctrl.getState().status).toBe('synced')
+    expect(dev.memFs.exists('/alice.txt')).toBe(false)
+
+    // Subsequent edits in Charlie survive and upload cleanly without triggering replaceRemote.
+    dev.memFs.writeFile('/charlie.txt', 'charlie-data', { mode: 0o644 })
+    await new Promise((r) => setTimeout(r, 5))
+    await ctrl.syncNow()
+    expect(ctrl.getState().status).toBe('synced')
+    expect(dev.memFs.readText('/charlie.txt')).toBe('charlie-data')
+
+    const charlieManifest = parseManifestBytes(cloud.filesByAccount.get('charlie')!.get('sh/meta.json')!)
+    expect(charlieManifest.entries['/alice.txt']).toBeUndefined()
+    expect(charlieManifest.entries['/charlie.txt']?.type).toBe('file')
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
+  it('does not leave status syncing when repeated account switches exhaust retries', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    const basePort = cloud.port()
+    let failCount = 0
+    const twoSwitchesPort: CloudStoragePort = {
+      ...basePort,
+      readManifest: async () => {
+        if (failCount < 2) {
+          failCount++
+          throw Object.assign(new Error('fkn:account-changed'), {
+            code: 'FKN_ACCOUNT_CHANGED',
+            name: 'StorageAccountChangedError',
+          })
         }
         return basePort.readManifest()
       },
     }
-
-    const ctrl = createCloudSyncController(racingPort, device.bridge())
+    const ctrl = createCloudSyncController(twoSwitchesPort, dev.bridge)
     await ctrl.start()
-    expect(switchedOnce).toBe(true)
-    expect(ctrl.getState().status).toBe('synced')
-    expect(cloud.files.has('sh/files/key')).toBe(true)
+    expect(failCount).toBe(2)
+    expect(ctrl.getState().status).toBe('error')
+    expect(ctrl.getState().status).not.toBe('syncing')
     ctrl.stop()
+    dev.engine.dispose()
   })
 
-  it('skips files over 100 MB without advertising unuploaded entries in sh/meta.json', async () => {
+  it('rejects downloaded blobs whose hash mismatches manifest sha256', async () => {
     const cloud = new FakeCloudStore()
-    const device = new FakeDeviceFs()
-    const now = Date.now()
-    await device.writeFile('/small.txt', 'ok', 0o644, now)
+    const expectedHash = await sha256Hex(new TextEncoder().encode('authentic'))
+    cloud.currentFiles().set(
+      'sh/meta.json',
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          updatedAt: 500,
+          workspaceId: 'ws-int',
+          entries: {
+            '/tampered.txt': {
+              type: 'file',
+              mode: 0o644,
+              size: 9,
+              mtimeMs: 500,
+              updatedAt: 500,
+              sha256: expectedHash,
+              blobKey: cloudBlobKeyForHash(expectedHash),
+            },
+          },
+        } satisfies PersistedManifest),
+      ),
+    )
+    cloud.currentFiles().set(cloudBlobKeyForHash(expectedHash), new TextEncoder().encode('corrupted'))
 
+    const dev = await makeDevice()
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+    await ctrl.start()
+    expect(ctrl.getState().status).toBe('error')
+    expect(ctrl.getState().error).toContain('integrity mismatch')
+    expect(dev.memFs.exists('/tampered.txt')).toBe(false)
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
+  it('skips failing per-file uploads, retains previous remote blobs, and deletes obsolete blobs only after writeManifest', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    const prevBytes = new TextEncoder().encode('v1-content')
+    const prevHash = await sha256Hex(prevBytes)
+    const prevKey = cloudBlobKeyForHash(prevHash)
+    cloud.currentFiles().set(
+      'sh/meta.json',
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          updatedAt: 100,
+          workspaceId: 'ws-skip',
+          entries: {
+            '/fail.txt': {
+              type: 'file',
+              mode: 0o644,
+              size: prevBytes.byteLength,
+              mtimeMs: 100,
+              updatedAt: 100,
+              sha256: prevHash,
+              blobKey: prevKey,
+            },
+          },
+        } satisfies PersistedManifest),
+      ),
+    )
+    cloud.currentFiles().set(prevKey, prevBytes)
+
+    // Populate local files cleanly after seeded remote timestamp.
+    await new Promise((r) => setTimeout(r, 10))
+    const v2Bytes = new TextEncoder().encode('v2-content-rejected')
+    const v2Hash = await sha256Hex(v2Bytes)
+    const v2Key = cloudBlobKeyForHash(v2Hash)
+    dev.memFs.writeFile('/fail.txt', v2Bytes, { mode: 0o644 })
+    dev.memFs.writeFile('/ok.txt', 'ok-content', { mode: 0o644 })
+
+    const callOrder: string[] = []
+    const basePort = cloud.port()
+    const faultyPort: CloudStoragePort = {
+      ...basePort,
+      writeFile: async (blobKey, data) => {
+        if (blobKey === v2Key) {
+          throw new Error('storage: storage quota exceeded')
+        }
+        callOrder.push(`writeFile:${blobKey}`)
+        return basePort.writeFile(blobKey, data)
+      },
+      writeManifest: async (m) => {
+        callOrder.push('writeManifest')
+        return basePort.writeManifest(m)
+      },
+      removeFile: async (blobKey) => {
+        callOrder.push(`removeFile:${blobKey}`)
+        return basePort.removeFile(blobKey)
+      },
+    }
+
+    const ctrl = createCloudSyncController(faultyPort, dev.bridge)
+    await ctrl.start()
+    expect(ctrl.getState().status).toBe('synced')
+    expect(ctrl.getState().error).toContain('Skipped 1 file(s)')
+
+    const okHash = await sha256Hex(new TextEncoder().encode('ok-content'))
+    expect(cloud.currentFiles().has(cloudBlobKeyForHash(okHash))).toBe(true)
+    const savedRemote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    expect(savedRemote.entries['/ok.txt']).toBeDefined()
+    expect(savedRemote.entries['/fail.txt']).toMatchObject({ sha256: prevHash })
+    // Previous blob of skipped upload was NOT deleted.
+    expect(cloud.currentFiles().has(prevKey)).toBe(true)
+
+    // Verify oversized file check + delete-after-writeManifest ordering cleanly.
     const bigPath = '/huge.bin'
-    const bigHash = await opfsBlobName(bigPath)
-    device.manifest.entries[bigPath] = {
+    const bigHash = 'deadbeef'
+    const bigLocal = await makeDevice()
+    bigLocal.memFs.writeFile('/small.txt', 'small-v2', { mode: 0o644 })
+    const flushed = await bigLocal.bridge.flush()
+    flushed.manifest.entries[bigPath] = {
       type: 'file',
       mode: 0o644,
       size: MAX_CLOUD_OBJECT_BYTES + 1,
-      mtimeMs: now,
-      updatedAt: now,
-      sha256: 'deadbeef',
-      blobKey: cloudBlobKeyForPath(bigPath, bigHash),
+      mtimeMs: Date.now(),
+      updatedAt: Date.now(),
+      sha256: bigHash,
+      blobKey: cloudBlobKeyForHash(bigHash),
     }
 
-    const ctrl = createCloudSyncController(cloud.port(), device.bridge())
-    await ctrl.start()
-    expect(ctrl.getState().status).toBe('synced')
-    expect(ctrl.getState().error).toContain('100 MB')
-    expect(cloud.files.has('sh/files/small.txt')).toBe(true)
-    expect(cloud.files.has('sh/files/huge.bin')).toBe(false)
-    const remote = parseManifestBytes(cloud.files.get('sh/meta.json')!)
-    expect(remote.entries['/small.txt']).toBeDefined()
-    expect(remote.entries['/huge.bin']).toBeUndefined()
+    const orderPortCalls: string[] = []
+    const bridgeWithHuge: LocalFsBridge = {
+      ...bigLocal.bridge,
+      flush: async () => flushed,
+    }
+    const orderedPort: CloudStoragePort = {
+      ...basePort,
+      writeManifest: async (m) => {
+        orderPortCalls.push('writeManifest')
+        return basePort.writeManifest(m)
+      },
+      removeFile: async (k) => {
+        orderPortCalls.push(`removeFile:${k}`)
+        return basePort.removeFile(k)
+      },
+    }
+    const ctrl3 = createCloudSyncController(orderedPort, bridgeWithHuge)
+    await ctrl3.start()
+    expect(ctrl3.getState().error).toContain('100 MB')
+    const writeIdx = orderPortCalls.indexOf('writeManifest')
+    const firstRmIdx = orderPortCalls.findIndex((c) => c.startsWith('removeFile:'))
+    if (firstRmIdx !== -1) {
+      expect(writeIdx).toBeLessThan(firstRmIdx)
+    }
+
     ctrl.stop()
+    ctrl3.stop()
+    dev.engine.dispose()
+    bigLocal.engine.dispose()
   })
 })

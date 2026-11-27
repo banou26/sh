@@ -41,6 +41,7 @@ export type PersistedEntry =
 export type PersistedManifest = {
   v: 1
   updatedAt: number
+  workspaceId?: string
   entries: Record<string, PersistedEntry>
 }
 
@@ -56,8 +57,6 @@ export type MergeResult = {
   toDeleteRemoteBlobs: string[]
   remoteDirty: boolean
 }
-
-const textEncoder = new TextEncoder()
 
 export const normalizePath = (p: string): string => {
   const parts: string[] = []
@@ -84,27 +83,28 @@ export const sha256Hex = async (data: Uint8Array): Promise<string> => {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export const opfsBlobName = (path: string): Promise<string> =>
-  sha256Hex(textEncoder.encode(normalizePath(path)))
-
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
-/**
- * Derive a valid relative `@fkn/lib/cloud/fs` key (`sh/files/...` when readable and within
- * platform path/segment limits, falling back to `sh/blobs/<pathHash>`).
- */
-export const cloudBlobKeyForPath = (path: string, pathHash: string): string => {
-  const norm = normalizePath(path)
-  const rel = norm.slice(1)
-  if (!rel || rel.length > 900 || CONTROL_CHAR_RE.test(rel)) {
-    return `sh/blobs/${pathHash}`
+const validateHashSegment = (sha256: string): string => {
+  if (
+    !sha256 ||
+    sha256 === '.' ||
+    sha256 === '..' ||
+    sha256.includes('/') ||
+    sha256.includes('\\') ||
+    CONTROL_CHAR_RE.test(sha256)
+  ) {
+    throw new Error(`Invalid content hash: ${sha256}`)
   }
-  const segments = rel.split('/')
-  if (segments.length > 60 || segments.some((s) => !s || s === '.' || s === '..')) {
-    return `sh/blobs/${pathHash}`
-  }
-  return `sh/files/${rel}`
+  return sha256
 }
+
+/** Derive the content-addressed OPFS blob filename for a SHA-256 hex digest. */
+export const opfsBlobNameForHash = (sha256: string): string => validateHashSegment(sha256)
+
+/** Derive a content-addressed `@fkn/lib/cloud/fs` blob key (`sh/blobs/<sha256>`). */
+export const cloudBlobKeyForHash = (sha256: string): string =>
+  `sh/blobs/${validateHashSegment(sha256)}`
 
 export const entryTimestamp = (entry: PersistedEntry): number =>
   entry.type === 'deleted' ? entry.deletedAt : entry.updatedAt
@@ -124,6 +124,11 @@ const isEntryValid = (entry: unknown): entry is PersistedEntry => {
         isFiniteNumber(e.updatedAt) &&
         typeof e.sha256 === 'string' &&
         e.sha256.length > 0 &&
+        e.sha256 !== '.' &&
+        e.sha256 !== '..' &&
+        !e.sha256.includes('/') &&
+        !e.sha256.includes('\\') &&
+        !CONTROL_CHAR_RE.test(e.sha256) &&
         typeof e.blobKey === 'string' &&
         e.blobKey.length > 0 &&
         !e.blobKey.startsWith('/')
@@ -148,6 +153,12 @@ export const isManifestValid = (raw: unknown): raw is PersistedManifest => {
   if (!raw || typeof raw !== 'object') return false
   const m = raw as Record<string, unknown>
   if (m.v !== 1 || !isFiniteNumber(m.updatedAt)) return false
+  if (
+    m.workspaceId !== undefined &&
+    (typeof m.workspaceId !== 'string' || m.workspaceId.length === 0 || m.workspaceId.length > 128)
+  ) {
+    return false
+  }
   if (!m.entries || typeof m.entries !== 'object' || Array.isArray(m.entries)) return false
   for (const [key, val] of Object.entries(m.entries as Record<string, unknown>)) {
     if (!key.startsWith('/') || key === '/' || key.includes('\0')) return false
@@ -218,6 +229,7 @@ const pickWinner = (a: PersistedEntry, b: PersistedEntry): PersistedEntry => {
 export const cloneManifest = (m: PersistedManifest): PersistedManifest => ({
   v: 1,
   updatedAt: m.updatedAt,
+  ...(m.workspaceId !== undefined ? { workspaceId: m.workspaceId } : {}),
   entries: Object.fromEntries(Object.entries(m.entries).map(([k, v]) => [k, { ...v }])),
 })
 
@@ -279,7 +291,10 @@ export const mergeManifests = (
     }
   }
 
-  let remoteDirty = remote.updatedAt === 0 && Object.keys(entries).length > 0
+  const workspaceId = remote.workspaceId ?? local.workspaceId
+  let remoteDirty =
+    (remote.updatedAt === 0 && Object.keys(entries).length > 0) ||
+    (workspaceId !== undefined && remote.workspaceId === undefined)
   const toApplyLocally: string[] = []
   const toDownloadBlobs: string[] = []
   const toUpload: string[] = []
@@ -327,7 +342,12 @@ export const mergeManifests = (
   )
 
   return {
-    merged: { v: 1, updatedAt: maxUpdatedAt, entries },
+    merged: {
+      v: 1,
+      updatedAt: maxUpdatedAt,
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      entries,
+    },
     toApplyLocally,
     toDownloadBlobs,
     toUpload,

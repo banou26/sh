@@ -33,7 +33,7 @@ export interface RemoteFilePayload {
 
 export type WorkerToMain =
   | { type: 'boot:progress'; stage: string }
-  | { type: 'boot:ready'; timings: BootTimings }
+  | { type: 'boot:ready'; timings: BootTimings; support: SupportReport }
   | { type: 'boot:unsupported'; problems: string[]; report: SupportReport }
   | { type: 'boot:error'; message: string }
   | { type: 'pty:output'; data: Uint8Array }
@@ -57,6 +57,7 @@ export type RpcRequest =
   | { type: 'rpc'; id: number; method: 'fs:chmod'; path: string; mode: number }
   | { type: 'rpc'; id: number; method: 'fs:flush' }
   | { type: 'rpc'; id: number; method: 'fs:applyRemote'; merged: PersistedManifest; files: RemoteFilePayload[] }
+  | { type: 'rpc'; id: number; method: 'fs:replaceRemote'; manifest: PersistedManifest; files: RemoteFilePayload[] }
   | { type: 'rpc'; id: number; method: 'net:ready' }
   | { type: 'rpc'; id: number; method: 'exec'; cmd: string; args?: string[]; opts?: StringExecOptions }
   | { type: 'rpc'; id: number; method: 'shutdown' }

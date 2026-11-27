@@ -4,6 +4,7 @@ import {
   isManifestValid,
   MAX_CLOUD_OBJECT_BYTES,
   mergeManifests,
+  sha256Hex,
   type PersistedManifest,
 } from './manifest.ts'
 import type { FlushResult, RemoteFilePayload } from './protocol.ts'
@@ -40,6 +41,7 @@ export interface LocalFsBridge {
   flush(): Promise<FlushResult>
   readFile(path: string): Promise<Uint8Array>
   applyRemote(merged: PersistedManifest, files: RemoteFilePayload[]): Promise<boolean>
+  replaceRemote(manifest: PersistedManifest, files: RemoteFilePayload[]): Promise<boolean>
 }
 
 export interface CloudSyncController {
@@ -55,11 +57,21 @@ export interface CloudSyncController {
 }
 
 const SYNC_DEBOUNCE_MS = 800
+const POLL_INTERVAL_MS = 60_000
 const SYNC_LOCK_NAME = 'sh-cloud-sync'
 
 const fieldString = (err: unknown, key: 'code' | 'name' | 'message'): string => {
   const value = (err as Record<string, unknown> | null)?.[key]
   return typeof value === 'string' ? value : ''
+}
+
+const generateWorkspaceId = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 export const isLockedError = (err: unknown): boolean => {
@@ -76,23 +88,39 @@ export const isAccountChangedError = (err: unknown): boolean => {
   return (
     code === 'FKN_ACCOUNT_CHANGED' ||
     name === 'StorageAccountChangedError' ||
-    message.startsWith('fkn:account-changed')
+    message.startsWith('fkn:account-changed') ||
+    message === 'storage: the signed-in account changed'
   )
 }
 
 export const isNotConnectedError = (err: unknown): boolean => {
-  const message = fieldString(err, 'message')
-  return message === 'Not signed in' || message.startsWith('storage: not connected')
-}
-
-export const isOfflineError = (err: unknown): boolean => {
+  const code = fieldString(err, 'code')
   const name = fieldString(err, 'name')
   const message = fieldString(err, 'message')
   return (
+    code === 'FKN_ACCOUNT_PIN_UNSUPPORTED' ||
+    name === 'StorageAccountPinUnsupportedError' ||
+    message === 'Not signed in' ||
+    message === 'storage: storing needs an account' ||
+    message.startsWith('storage: not connected') ||
+    message.startsWith('fkn:account-pin-unsupported')
+  )
+}
+
+export const isOfflineError = (err: unknown): boolean => {
+  const code = fieldString(err, 'code')
+  const name = fieldString(err, 'name')
+  const message = fieldString(err, 'message')
+  return (
+    code === 'FKN_API_UNREACHABLE' ||
     name === 'BrokerUnreachableError' ||
     message === 'storage: api unreachable' ||
+    message === 'fs: cloud unreachable' ||
+    message === 'storage: storage is unavailable' ||
     message.includes('no broker connection') ||
-    message.toLowerCase().includes('network')
+    message === 'Failed to fetch' ||
+    message === 'Load failed' ||
+    message === 'NetworkError when attempting to fetch resource.'
   )
 }
 
@@ -112,6 +140,31 @@ const withSyncLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   return fn()
 }
 
+const manifestsHaveSameEntries = (a: PersistedManifest, b: PersistedManifest): boolean => {
+  const keys = new Set([...Object.keys(a.entries), ...Object.keys(b.entries)])
+  for (const key of keys) {
+    if (!entriesEqual(a.entries[key], b.entries[key])) return false
+  }
+  return true
+}
+
+const shouldReplaceWorkspace = (
+  localManifest: PersistedManifest,
+  remote: PersistedManifest | null,
+  accountSwitched: boolean,
+): boolean => {
+  if (localManifest.workspaceId === undefined) {
+    return false
+  }
+  if (!remote) {
+    return true
+  }
+  if (remote.workspaceId !== undefined) {
+    return remote.workspaceId !== localManifest.workspaceId
+  }
+  return accountSwitched
+}
+
 export function createCloudSyncController(
   port: CloudStoragePort,
   local: LocalFsBridge,
@@ -122,12 +175,32 @@ export function createCloudSyncController(
   let started = false
   let stopped = false
   let accountEpoch = 0
+  let pendingAccountSwitch = false
   let dirty = false
   let syncing = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
   let unsubscribeAccount: (() => void) | null = null
   let inFlightSync: Promise<SyncState> | null = null
   let tabQueue: Promise<unknown> = Promise.resolve()
+
+  const clearPollTimer = (): void => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  const schedulePoll = (): void => {
+    clearPollTimer()
+    if (!started || stopped || !state.accountName) return
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      if (!stopped && state.accountName && !syncing) {
+        void syncNow()
+      }
+    }, POLL_INTERVAL_MS)
+  }
 
   const setState = (next: Partial<SyncState>): void => {
     const merged: SyncState = { ...state, ...next }
@@ -153,6 +226,27 @@ export function createCloudSyncController(
     return name
   }
 
+  const downloadVerifiedFiles = async (
+    manifest: PersistedManifest,
+    paths: Iterable<string>,
+    ensureSameAccount: () => void,
+  ): Promise<RemoteFilePayload[]> => {
+    const downloaded: RemoteFilePayload[] = []
+    for (const path of paths) {
+      const entry = manifest.entries[path]
+      if (!entry || entry.type !== 'file') continue
+      ensureSameAccount()
+      const bytes = await port.readFile(entry.blobKey)
+      if (!bytes) continue
+      const actualSha = await sha256Hex(bytes)
+      if (actualSha !== entry.sha256) {
+        throw new Error(`Remote blob integrity mismatch for ${path}`)
+      }
+      downloaded.push({ path, data: bytes })
+    }
+    return downloaded
+  }
+
   const runSyncPass = async (): Promise<SyncState> => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const startEpoch = accountEpoch
@@ -164,6 +258,7 @@ export function createCloudSyncController(
 
       const availability = await port.cloudAvailability().catch(() => 'unknown' as const)
       if (availability === 'disconnected') {
+        clearPollTimer()
         setState({ status: 'local', accountName: null, error: null })
         return state
       }
@@ -174,6 +269,8 @@ export function createCloudSyncController(
           accountName: info?.name ?? null,
           error: null,
         })
+        if (info) schedulePoll()
+        else clearPollTimer()
         return state
       }
 
@@ -185,96 +282,166 @@ export function createCloudSyncController(
         const { manifest: localManifest } = await local.flush()
         ensureSameAccount()
         const remote = await port.readManifest()
+
+        if (shouldReplaceWorkspace(localManifest, remote, pendingAccountSwitch)) {
+          const targetManifest: PersistedManifest = remote
+            ? cloneManifest(remote)
+            : { v: 1, updatedAt: Date.now(), workspaceId: generateWorkspaceId(), entries: {} }
+          const remoteMissingWorkspaceId = !remote || !remote.workspaceId
+          if (!targetManifest.workspaceId) {
+            targetManifest.workspaceId = generateWorkspaceId()
+          }
+          if (remoteMissingWorkspaceId) {
+            ensureSameAccount()
+            await port.writeManifest(targetManifest)
+          }
+          const downloaded = await downloadVerifiedFiles(
+            targetManifest,
+            Object.keys(targetManifest.entries),
+            ensureSameAccount,
+          )
+          await local.replaceRemote(targetManifest, downloaded)
+          pendingAccountSwitch = false
+          setState({ status: 'synced', error: null })
+          schedulePoll()
+          return state
+        }
+
         const remoteManifest: PersistedManifest = remote ?? { v: 1, updatedAt: 0, entries: {} }
         const diff = mergeManifests(localManifest, remoteManifest)
+        const workspaceId = remote?.workspaceId ?? localManifest.workspaceId ?? generateWorkspaceId()
+        diff.merged.workspaceId = workspaceId
 
-        const downloaded: RemoteFilePayload[] = []
-        for (const path of diff.toDownloadBlobs) {
-          const entry = diff.merged.entries[path]
-          if (!entry || entry.type !== 'file') continue
-          ensureSameAccount()
-          const bytes = await port.readFile(entry.blobKey)
-          if (!bytes) continue
-          downloaded.push({ path, data: bytes })
-        }
+        const downloaded = await downloadVerifiedFiles(
+          diff.merged,
+          diff.toDownloadBlobs,
+          ensureSameAccount,
+        )
 
+        const preWriteLocalWorkspaceId = remote?.workspaceId ?? localManifest.workspaceId
         if (diff.toApplyLocally.length > 0) {
-          await local.applyRemote(diff.merged, downloaded)
+          await local.applyRemote(
+            {
+              ...diff.merged,
+              ...(preWriteLocalWorkspaceId !== undefined ? { workspaceId: preWriteLocalWorkspaceId } : {}),
+            },
+            downloaded,
+          )
         }
 
-        const skippedLargePaths: string[] = []
+        const skippedPaths: string[] = []
+        let oversizedCount = 0
         for (const path of diff.toUpload) {
           const entry = diff.merged.entries[path]
           if (!entry || entry.type !== 'file') continue
           if (entry.size > MAX_CLOUD_OBJECT_BYTES) {
-            skippedLargePaths.push(path)
+            skippedPaths.push(path)
+            oversizedCount++
             continue
           }
-          const bytes = await local.readFile(path)
-          if (bytes.byteLength > MAX_CLOUD_OBJECT_BYTES) {
-            skippedLargePaths.push(path)
-            continue
+          try {
+            const bytes = await local.readFile(path)
+            if (bytes.byteLength > MAX_CLOUD_OBJECT_BYTES) {
+              skippedPaths.push(path)
+              oversizedCount++
+              continue
+            }
+            ensureSameAccount()
+            await port.writeFile(entry.blobKey, bytes)
+          } catch (err) {
+            if (
+              isAccountChangedError(err) ||
+              isLockedError(err) ||
+              isNotConnectedError(err) ||
+              isOfflineError(err)
+            ) {
+              throw err
+            }
+            skippedPaths.push(path)
           }
-          ensureSameAccount()
-          await port.writeFile(entry.blobKey, bytes)
         }
 
+        let manifestForRemote = diff.merged
+        let shouldWriteRemote =
+          diff.remoteDirty || remote === null || manifestForRemote.workspaceId !== remoteManifest.workspaceId
+        if (skippedPaths.length > 0) {
+          manifestForRemote = cloneManifest(diff.merged)
+          for (const p of skippedPaths) {
+            const prevRemote = remoteManifest.entries[p]
+            if (prevRemote) manifestForRemote.entries[p] = { ...prevRemote }
+            else delete manifestForRemote.entries[p]
+          }
+          shouldWriteRemote =
+            remote === null ||
+            manifestForRemote.workspaceId !== remoteManifest.workspaceId ||
+            !manifestsHaveSameEntries(manifestForRemote, remoteManifest)
+        }
+
+        if (shouldWriteRemote) {
+          ensureSameAccount()
+          await port.writeManifest(manifestForRemote)
+        }
+
+        if (preWriteLocalWorkspaceId !== workspaceId || localManifest.workspaceId !== workspaceId) {
+          await local.applyRemote(diff.merged, [])
+        }
+
+        const retainedBlobKeys = new Set<string>()
+        for (const entry of Object.values(manifestForRemote.entries)) {
+          if (entry.type === 'file') retainedBlobKeys.add(entry.blobKey)
+        }
         for (const oldKey of diff.toDeleteRemoteBlobs) {
+          if (retainedBlobKeys.has(oldKey)) continue
           ensureSameAccount()
           await port.removeFile(oldKey).catch(() => {})
         }
 
-        if (diff.remoteDirty) {
-          let manifestForRemote = diff.merged
-          let shouldWriteRemote = true
-          if (skippedLargePaths.length > 0) {
-            manifestForRemote = cloneManifest(diff.merged)
-            for (const p of skippedLargePaths) {
-              const prevRemote = remoteManifest.entries[p]
-              if (prevRemote) manifestForRemote.entries[p] = { ...prevRemote }
-              else delete manifestForRemote.entries[p]
-            }
-            const keys = new Set([
-              ...Object.keys(manifestForRemote.entries),
-              ...Object.keys(remoteManifest.entries),
-            ])
-            shouldWriteRemote = [...keys].some(
-              (k) => !entriesEqual(manifestForRemote.entries[k], remoteManifest.entries[k]),
-            )
-          }
-          if (shouldWriteRemote) {
-            ensureSameAccount()
-            await port.writeManifest(manifestForRemote)
-          }
+        pendingAccountSwitch = false
+        let warning: string | null = null
+        if (skippedPaths.length > 0) {
+          warning =
+            oversizedCount === skippedPaths.length
+              ? `Skipped ${oversizedCount} file(s) over 100 MB cloud limit`
+              : `Skipped ${skippedPaths.length} file(s) during cloud upload`
         }
-
-        const warning =
-          skippedLargePaths.length > 0
-            ? `Skipped ${skippedLargePaths.length} file(s) over 100 MB cloud limit`
-            : null
         setState({ status: 'synced', error: warning })
+        schedulePoll()
         return state
       } catch (err) {
         if (isAccountChangedError(err)) {
+          pendingAccountSwitch = true
           await refreshAccountName()
           continue
         }
         if (isLockedError(err)) {
+          clearPollTimer()
           setState({ status: 'locked', error: null })
           return state
         }
         if (isNotConnectedError(err)) {
+          clearPollTimer()
           setState({ status: 'local', accountName: null, error: null })
           return state
         }
         if (isOfflineError(err)) {
           setState({ status: 'offline', error: null })
+          schedulePoll()
           return state
         }
         setState({ status: 'error', error: err instanceof Error ? err.message : String(err) })
+        schedulePoll()
         return state
       }
     }
+
+    const info = await port.accountInfo().catch(() => null)
+    dirty = false
+    setState({
+      status: info ? 'error' : 'local',
+      accountName: info?.name ?? null,
+      error: info ? 'Account changed during sync' : null,
+    })
+    schedulePoll()
     return state
   }
 
@@ -338,7 +505,10 @@ export function createCloudSyncController(
       // Do not block startup on broker reachability; subscribe in background.
       void port
         .onAccountChange((change) => {
-          if (change.switched) accountEpoch++
+          if (change.switched) {
+            accountEpoch++
+            pendingAccountSwitch = true
+          }
           void refreshAccountName().then(() => syncNow())
         })
         .then((unsub) => {
@@ -354,6 +524,7 @@ export function createCloudSyncController(
         clearTimeout(debounceTimer)
         debounceTimer = null
       }
+      clearPollTimer()
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline)
       }
@@ -378,6 +549,8 @@ export function createCloudSyncController(
     async logout(): Promise<void> {
       await port.logout().catch(() => {})
       accountEpoch++
+      pendingAccountSwitch = false
+      clearPollTimer()
       setState({ status: 'local', accountName: null, error: null })
     },
     async unlock(): Promise<void> {

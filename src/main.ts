@@ -116,6 +116,12 @@ const syncController = createCloudSyncController(createFknCloudPort(), {
     const transfers = copied.map((f) => f.data.buffer)
     return callRpc<boolean>({ method: 'fs:applyRemote', merged, files: copied }, transfers)
   },
+  replaceRemote: async (manifest, files) => {
+    await readyPromise
+    const copied = files.map((f) => ({ path: f.path, data: new Uint8Array(f.data) }))
+    const transfers = copied.map((f) => f.data.buffer)
+    return callRpc<boolean>({ method: 'fs:replaceRemote', manifest, files: copied }, transfers)
+  },
 })
 
 syncController.onStateChange(renderSyncState)
@@ -331,14 +337,7 @@ async function startSession(): Promise<void> {
         readyReject(new Error(`Unsupported browser: ${msg.problems.join('; ')}`))
         break
       case 'boot:ready':
-        lastSupport = {
-          ok: true,
-          wasm: true,
-          bigint: true,
-          jspi: true,
-          memory64: false,
-          problems: [],
-        }
+        lastSupport = msg.support
         lastTimings = msg.timings
         statusEl.textContent = `ready (${msg.timings.spawnedMs} ms)`
         void refreshSidebar()
@@ -497,6 +496,10 @@ const flushBeforeHide = (): void => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     flushBeforeHide()
+  } else if (document.visibilityState === 'visible') {
+    if (syncController.getState().accountName) {
+      void syncController.syncNow()
+    }
   }
 })
 
