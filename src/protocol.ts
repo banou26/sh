@@ -1,4 +1,5 @@
-import type { ExecOptions, ExecResult, MemoryFsChange } from 'unkernel/web'
+import type { ExecOptions, ExecResult, MemoryFsChange, SupportReport } from 'unkernel/web'
+import type { PersistedManifest } from './manifest.ts'
 
 export interface FsEntryInfo {
   name: string
@@ -7,6 +8,7 @@ export interface FsEntryInfo {
   size: number
   mode: number
   mtimeMs: number
+  target?: string
 }
 
 export interface BootTimings {
@@ -19,14 +21,26 @@ export interface BootTimings {
   jit: boolean
 }
 
+export interface FlushResult {
+  manifest: PersistedManifest
+  revision: number
+}
+
+export interface RemoteFilePayload {
+  path: string
+  data: Uint8Array
+}
+
 export type WorkerToMain =
   | { type: 'boot:progress'; stage: string }
   | { type: 'boot:ready'; timings: BootTimings }
+  | { type: 'boot:unsupported'; problems: string[]; report: SupportReport }
   | { type: 'boot:error'; message: string }
   | { type: 'pty:output'; data: Uint8Array }
   | { type: 'pty:first-output'; ms: number }
   | { type: 'pty:exit'; summary: string }
   | { type: 'fs:changed'; change: MemoryFsChange }
+  | { type: 'fs:persisted'; revision: number }
   | { type: 'log'; message: string }
   | { type: 'rpc:result'; id: number; ok: true; result: unknown }
   | { type: 'rpc:result'; id: number; ok: false; error: string }
@@ -37,9 +51,13 @@ export type RpcRequest =
   | { type: 'rpc'; id: number; method: 'fs:list'; path: string }
   | { type: 'rpc'; id: number; method: 'fs:read'; path: string }
   | { type: 'rpc'; id: number; method: 'fs:write'; path: string; data: Uint8Array; mode?: number }
-  | { type: 'rpc'; id: number; method: 'fs:mkdir'; path: string }
+  | { type: 'rpc'; id: number; method: 'fs:mkdir'; path: string; mode?: number }
   | { type: 'rpc'; id: number; method: 'fs:rm'; path: string }
   | { type: 'rpc'; id: number; method: 'fs:rename'; from: string; to: string }
+  | { type: 'rpc'; id: number; method: 'fs:chmod'; path: string; mode: number }
+  | { type: 'rpc'; id: number; method: 'fs:flush' }
+  | { type: 'rpc'; id: number; method: 'fs:applyRemote'; merged: PersistedManifest; files: RemoteFilePayload[] }
+  | { type: 'rpc'; id: number; method: 'net:ready' }
   | { type: 'rpc'; id: number; method: 'exec'; cmd: string; args?: string[]; opts?: StringExecOptions }
   | { type: 'rpc'; id: number; method: 'shutdown' }
 

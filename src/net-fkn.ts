@@ -4,8 +4,23 @@ import type { NetBackend, NetConnection, NetConnectionEvents } from 'unkernel/we
 
 const textEncoder = new TextEncoder()
 
+let warmPromise: Promise<void> | null = null
+
+export function warmFknDataPlane(): Promise<void> {
+  if (!warmPromise) {
+    warmPromise = dnsLookup('127.0.0.1', { family: 4 })
+      .then(() => undefined)
+      .catch((err) => {
+        warmPromise = null
+        throw err
+      })
+  }
+  return warmPromise
+}
+
 export function createFknNetBackend(): NetBackend {
   const active = new Set<NetConnection>()
+  void warmFknDataPlane().catch(() => {})
 
   return {
     async lookup(name: string): Promise<string[]> {

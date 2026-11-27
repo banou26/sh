@@ -1,0 +1,337 @@
+export const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const MAX_CLOUD_OBJECT_BYTES = 100_000_000
+export const DEFAULT_SEED_TIMESTAMP = 1
+
+export type PersistedFileEntry = {
+  type: 'file'
+  mode: number
+  size: number
+  mtimeMs: number
+  updatedAt: number
+  sha256: string
+  blobKey: string
+}
+
+export type PersistedDirEntry = {
+  type: 'dir'
+  mode: number
+  mtimeMs: number
+  updatedAt: number
+}
+
+export type PersistedSymlinkEntry = {
+  type: 'symlink'
+  target: string
+  mode: number
+  mtimeMs: number
+  updatedAt: number
+}
+
+export type PersistedDeletedEntry = {
+  type: 'deleted'
+  deletedAt: number
+}
+
+export type PersistedEntry =
+  | PersistedFileEntry
+  | PersistedDirEntry
+  | PersistedSymlinkEntry
+  | PersistedDeletedEntry
+
+export type PersistedManifest = {
+  v: 1
+  updatedAt: number
+  entries: Record<string, PersistedEntry>
+}
+
+export type MergeResult = {
+  merged: PersistedManifest
+  /** Paths whose local MemoryFs/OPFS entry must be updated or removed. */
+  toApplyLocally: string[]
+  /** Live file paths in `toApplyLocally` whose bytes must be fetched from cloud.fs. */
+  toDownloadBlobs: string[]
+  /** Live file paths whose bytes must be uploaded to cloud.fs. */
+  toUpload: string[]
+  /** Obsolete cloud.fs blob keys eligible for removal after upload/merge. */
+  toDeleteRemoteBlobs: string[]
+  remoteDirty: boolean
+}
+
+const textEncoder = new TextEncoder()
+
+export const normalizePath = (p: string): string => {
+  const parts: string[] = []
+  for (const part of p.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') throw new Error(`Invalid path: ${p}`)
+    parts.push(part)
+  }
+  return parts.length === 0 ? '/' : `/${parts.join('/')}`
+}
+
+export const pathDepth = (p: string): number => (p === '/' ? 0 : p.split('/').length - 1)
+
+export const parentPath = (p: string): string => {
+  const norm = normalizePath(p)
+  if (norm === '/') return '/'
+  const idx = norm.lastIndexOf('/')
+  return idx <= 0 ? '/' : norm.slice(0, idx)
+}
+
+export const sha256Hex = async (data: Uint8Array): Promise<string> => {
+  const copy = new Uint8Array(data)
+  const digest = await crypto.subtle.digest('SHA-256', copy)
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+export const opfsBlobName = (path: string): Promise<string> =>
+  sha256Hex(textEncoder.encode(normalizePath(path)))
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+
+/**
+ * Derive a valid relative `@fkn/lib/cloud/fs` key (`sh/files/...` when readable and within
+ * platform path/segment limits, falling back to `sh/blobs/<pathHash>`).
+ */
+export const cloudBlobKeyForPath = (path: string, pathHash: string): string => {
+  const norm = normalizePath(path)
+  const rel = norm.slice(1)
+  if (!rel || rel.length > 900 || CONTROL_CHAR_RE.test(rel)) {
+    return `sh/blobs/${pathHash}`
+  }
+  const segments = rel.split('/')
+  if (segments.length > 60 || segments.some((s) => !s || s === '.' || s === '..')) {
+    return `sh/blobs/${pathHash}`
+  }
+  return `sh/files/${rel}`
+}
+
+export const entryTimestamp = (entry: PersistedEntry): number =>
+  entry.type === 'deleted' ? entry.deletedAt : entry.updatedAt
+
+const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+
+const isEntryValid = (entry: unknown): entry is PersistedEntry => {
+  if (!entry || typeof entry !== 'object') return false
+  const e = entry as Record<string, unknown>
+  switch (e.type) {
+    case 'file':
+      return (
+        isFiniteNumber(e.mode) &&
+        isFiniteNumber(e.size) &&
+        e.size >= 0 &&
+        isFiniteNumber(e.mtimeMs) &&
+        isFiniteNumber(e.updatedAt) &&
+        typeof e.sha256 === 'string' &&
+        e.sha256.length > 0 &&
+        typeof e.blobKey === 'string' &&
+        e.blobKey.length > 0 &&
+        !e.blobKey.startsWith('/')
+      )
+    case 'dir':
+      return isFiniteNumber(e.mode) && isFiniteNumber(e.mtimeMs) && isFiniteNumber(e.updatedAt)
+    case 'symlink':
+      return (
+        typeof e.target === 'string' &&
+        isFiniteNumber(e.mode) &&
+        isFiniteNumber(e.mtimeMs) &&
+        isFiniteNumber(e.updatedAt)
+      )
+    case 'deleted':
+      return isFiniteNumber(e.deletedAt)
+    default:
+      return false
+  }
+}
+
+export const isManifestValid = (raw: unknown): raw is PersistedManifest => {
+  if (!raw || typeof raw !== 'object') return false
+  const m = raw as Record<string, unknown>
+  if (m.v !== 1 || !isFiniteNumber(m.updatedAt)) return false
+  if (!m.entries || typeof m.entries !== 'object' || Array.isArray(m.entries)) return false
+  for (const [key, val] of Object.entries(m.entries as Record<string, unknown>)) {
+    if (!key.startsWith('/') || key === '/' || key.includes('\0')) return false
+    try {
+      if (normalizePath(key) !== key) return false
+    } catch {
+      return false
+    }
+    if (!isEntryValid(val)) return false
+  }
+  return true
+}
+
+export const entriesEqual = (a: PersistedEntry | undefined, b: PersistedEntry | undefined): boolean => {
+  if (!a || !b) return a === b
+  if (a.type !== b.type) return false
+  switch (a.type) {
+    case 'file': {
+      const bf = b as PersistedFileEntry
+      return (
+        a.mode === bf.mode &&
+        a.size === bf.size &&
+        a.mtimeMs === bf.mtimeMs &&
+        a.updatedAt === bf.updatedAt &&
+        a.sha256 === bf.sha256 &&
+        a.blobKey === bf.blobKey
+      )
+    }
+    case 'dir': {
+      const bd = b as PersistedDirEntry
+      return a.mode === bd.mode && a.mtimeMs === bd.mtimeMs && a.updatedAt === bd.updatedAt
+    }
+    case 'symlink': {
+      const bs = b as PersistedSymlinkEntry
+      return (
+        a.target === bs.target &&
+        a.mode === bs.mode &&
+        a.mtimeMs === bs.mtimeMs &&
+        a.updatedAt === bs.updatedAt
+      )
+    }
+    case 'deleted':
+      return a.deletedAt === (b as PersistedDeletedEntry).deletedAt
+  }
+}
+
+const canonicalSortKey = (e: PersistedEntry): string => {
+  switch (e.type) {
+    case 'deleted':
+      return `0:${e.deletedAt}`
+    case 'dir':
+      return `1:${e.mode}:${e.mtimeMs}`
+    case 'symlink':
+      return `2:${e.target}:${e.mode}:${e.mtimeMs}`
+    case 'file':
+      return `3:${e.sha256}:${e.mode}:${e.size}:${e.mtimeMs}:${e.blobKey}`
+  }
+}
+
+// Symmetric tie-breaker when both sides share an identical timestamp so both devices converge identically.
+const pickWinner = (a: PersistedEntry, b: PersistedEntry): PersistedEntry => {
+  const ta = entryTimestamp(a)
+  const tb = entryTimestamp(b)
+  if (ta !== tb) return ta > tb ? a : b
+  return canonicalSortKey(a) >= canonicalSortKey(b) ? a : b
+}
+
+export const cloneManifest = (m: PersistedManifest): PersistedManifest => ({
+  v: 1,
+  updatedAt: m.updatedAt,
+  entries: Object.fromEntries(Object.entries(m.entries).map(([k, v]) => [k, { ...v }])),
+})
+
+export const mergeManifests = (
+  local: PersistedManifest,
+  remote: PersistedManifest,
+  nowMs = Date.now(),
+): MergeResult => {
+  const allPaths = new Set([...Object.keys(local.entries), ...Object.keys(remote.entries)])
+  const entries: Record<string, PersistedEntry> = {}
+
+  for (const path of allPaths) {
+    const l = local.entries[path]
+    const r = remote.entries[path]
+    if (l && r) entries[path] = { ...pickWinner(l, r) }
+    else if (l) entries[path] = { ...l }
+    else if (r) entries[path] = { ...r }
+  }
+
+  // Resolve file/symlink vs descendant directory path collisions deterministically.
+  const livePaths = Object.keys(entries)
+    .filter((p) => entries[p].type !== 'deleted')
+    .sort((a, b) => pathDepth(a) - pathDepth(b) || a.localeCompare(b))
+
+  for (const p of livePaths) {
+    if (entries[p].type === 'deleted') continue
+    const segments = p.split('/').filter(Boolean)
+    let prefix = ''
+    for (let i = 0; i < segments.length - 1; i++) {
+      prefix += `/${segments[i]}`
+      const ancestor = entries[prefix]
+      if (!ancestor) continue
+      if (ancestor.type === 'deleted') {
+        const childTs = entryTimestamp(entries[p])
+        const dirTs = Math.max(childTs, ancestor.deletedAt + 1)
+        entries[prefix] = { type: 'dir', mode: 0o755, mtimeMs: dirTs, updatedAt: dirTs }
+      } else if (ancestor.type !== 'dir') {
+        const ancestorTs = entryTimestamp(ancestor)
+        const childTs = entryTimestamp(entries[p])
+        if (childTs >= ancestorTs) {
+          entries[prefix] = { type: 'dir', mode: 0o755, mtimeMs: childTs, updatedAt: childTs }
+        } else {
+          entries[p] = { type: 'deleted', deletedAt: ancestorTs }
+          break
+        }
+      }
+    }
+  }
+
+  // Prune expired tombstones only when neither side held a live entry for that path.
+  for (const path of Object.keys(entries)) {
+    const e = entries[path]
+    if (e.type !== 'deleted' || nowMs - e.deletedAt <= TOMBSTONE_TTL_MS) continue
+    const l = local.entries[path]
+    const r = remote.entries[path]
+    const neitherWasLive = (!l || l.type === 'deleted') && (!r || r.type === 'deleted')
+    if (neitherWasLive) {
+      delete entries[path]
+    }
+  }
+
+  let remoteDirty = remote.updatedAt === 0 && Object.keys(entries).length > 0
+  const toApplyLocally: string[] = []
+  const toDownloadBlobs: string[] = []
+  const toUpload: string[] = []
+  const activeBlobKeys = new Set<string>()
+
+  for (const [path, win] of Object.entries(entries)) {
+    if (win.type === 'file') activeBlobKeys.add(win.blobKey)
+
+    const l = local.entries[path]
+    const r = remote.entries[path]
+
+    if (!entriesEqual(win, l)) {
+      if (win.type !== 'deleted' || (l && l.type !== 'deleted')) {
+        toApplyLocally.push(path)
+      }
+      if (win.type === 'file' && (l?.type !== 'file' || l.sha256 !== win.sha256)) {
+        toDownloadBlobs.push(path)
+      }
+    }
+
+    if (!entriesEqual(win, r)) {
+      remoteDirty = true
+      if (win.type === 'file' && (r?.type !== 'file' || r.sha256 !== win.sha256 || r.blobKey !== win.blobKey)) {
+        toUpload.push(path)
+      }
+    }
+  }
+
+  for (const path of Object.keys(remote.entries)) {
+    if (!(path in entries)) {
+      remoteDirty = true
+    }
+  }
+
+  const toDeleteSet = new Set<string>()
+  for (const r of Object.values(remote.entries)) {
+    if (r.type === 'file' && !activeBlobKeys.has(r.blobKey)) {
+      toDeleteSet.add(r.blobKey)
+    }
+  }
+
+  const maxUpdatedAt = Object.values(entries).reduce(
+    (max, e) => Math.max(max, entryTimestamp(e)),
+    Math.max(local.updatedAt, remote.updatedAt),
+  )
+
+  return {
+    merged: { v: 1, updatedAt: maxUpdatedAt, entries },
+    toApplyLocally,
+    toDownloadBlobs,
+    toUpload,
+    toDeleteRemoteBlobs: [...toDeleteSet],
+    remoteDirty,
+  }
+}

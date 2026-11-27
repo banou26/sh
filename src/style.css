@@ -68,6 +68,32 @@ body {
   color: var(--muted);
 }
 
+.sync-badge[data-state='synced'] {
+  color: #3fb950;
+}
+
+.sync-badge[data-state='locked'] {
+  color: #d29922;
+}
+
+.sync-badge[data-state='error'] {
+  color: var(--danger);
+}
+
+.unsupported-msg {
+  padding: 16px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 .btn {
   appearance: none;
   border: 1px solid var(--border);
@@ -208,6 +234,12 @@ body {
 .file-size {
   font-family: var(--font-mono);
   font-size: 11px;
+  color: var(--muted);
+}
+
+.file-mode {
+  font-family: var(--font-mono);
+  font-size: 10px;
   color: var(--muted);
 }
 

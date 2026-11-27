@@ -2,11 +2,16 @@ import './node-shims.ts'
 import './style.css'
 
 import { relayWorker } from '@fkn/lib'
+import { apiWithin } from '@fkn/lib/api'
 import { FitAddon, init as initGhostty, Terminal } from 'ghostty-web'
+import type { SupportReport } from 'unkernel/web'
 
+import { createFknCloudPort } from './cloud-fkn.ts'
+import { createCloudSyncController, type SyncState } from './cloud-sync.ts'
 import type {
   BootTimings,
   ExecStringResult,
+  FlushResult,
   FsEntryInfo,
   MainToWorker,
   RpcRequestPayload,
@@ -17,6 +22,9 @@ import type {
 const MOUNT_ROOT = '/home/user/files'
 
 const statusEl = document.getElementById('status') as HTMLSpanElement
+const syncStatusEl = document.getElementById('sync-status') as HTMLSpanElement
+const unlockBtn = document.getElementById('unlock-btn') as HTMLButtonElement
+const accountBtn = document.getElementById('account-btn') as HTMLButtonElement
 const toggleSidebarBtn = document.getElementById('toggle-sidebar') as HTMLButtonElement
 const resetBtn = document.getElementById('reset-vm') as HTMLButtonElement
 const sidebarEl = document.getElementById('sidebar') as HTMLElement
@@ -41,6 +49,7 @@ let readyPromise = new Promise<BootTimings>((res, rej) => {
   readyReject = rej
 })
 let lastTimings: BootTimings | null = null
+let lastSupport: SupportReport | null = null
 let ptyTranscript = ''
 const decoder = new TextDecoder()
 
@@ -60,6 +69,8 @@ const formatSize = (bytes: number): string => {
   return `${(bytes / (1024 * 1024)).toFixed(1)}M`
 }
 
+const formatOctalMode = (mode: number): string => (mode & 0o777).toString(8).padStart(3, '0')
+
 function sendWorker(msg: MainToWorker, transfer: Transferable[] = []): void {
   if (!worker) throw new Error('Worker not started')
   worker.postMessage(msg, transfer)
@@ -75,6 +86,40 @@ function callRpc<T>(msg: RpcRequestPayload, transfer: Transferable[] = []): Prom
     sendWorker({ ...msg, type: 'rpc', id } as MainToWorker, transfer)
   })
 }
+
+function renderSyncState(sync: SyncState): void {
+  syncStatusEl.dataset.state = sync.status
+  syncStatusEl.textContent = sync.status
+  syncStatusEl.title = sync.error ?? ''
+  unlockBtn.hidden = sync.status !== 'locked'
+  if (sync.accountName) {
+    accountBtn.textContent = sync.accountName
+    accountBtn.title = 'Sign out'
+  } else {
+    accountBtn.textContent = 'Sign in'
+    accountBtn.title = 'Sign in with FKN'
+  }
+}
+
+const syncController = createCloudSyncController(createFknCloudPort(), {
+  flush: async () => {
+    await readyPromise
+    return callRpc<FlushResult>({ method: 'fs:flush' })
+  },
+  readFile: async (path: string) => {
+    await readyPromise
+    return callRpc<Uint8Array>({ method: 'fs:read', path })
+  },
+  applyRemote: async (merged, files) => {
+    await readyPromise
+    const copied = files.map((f) => ({ path: f.path, data: new Uint8Array(f.data) }))
+    const transfers = copied.map((f) => f.data.buffer)
+    return callRpc<boolean>({ method: 'fs:applyRemote', merged, files: copied }, transfers)
+  },
+})
+
+syncController.onStateChange(renderSyncState)
+renderSyncState(syncController.getState())
 
 async function refreshSidebar(): Promise<FsEntryInfo[]> {
   currentPathEl.textContent = toGuestPath(currentDir)
@@ -104,11 +149,25 @@ async function refreshSidebar(): Promise<FsEntryInfo[]> {
 
     const nameSpan = document.createElement('span')
     nameSpan.className = 'file-name'
-    nameSpan.textContent = entry.type === 'dir' ? `${entry.name}/` : entry.name
+    if (entry.type === 'dir') {
+      nameSpan.textContent = `${entry.name}/`
+    } else if (entry.type === 'symlink') {
+      nameSpan.textContent = entry.target ? `${entry.name} -> ${entry.target}` : entry.name
+    } else {
+      nameSpan.textContent = entry.name
+    }
     nameSpan.title = toGuestPath(entry.path)
 
     const meta = document.createElement('div')
     meta.className = 'file-meta'
+
+    const defaultMode = entry.type === 'dir' ? 0o755 : entry.type === 'symlink' ? 0o777 : 0o644
+    if ((entry.mode & 0o777) !== defaultMode) {
+      const modeSpan = document.createElement('span')
+      modeSpan.className = 'file-mode'
+      modeSpan.textContent = formatOctalMode(entry.mode)
+      meta.append(modeSpan)
+    }
 
     if (entry.type === 'file') {
       const sizeSpan = document.createElement('span')
@@ -174,6 +233,14 @@ async function uploadFiles(files: FileList | File[], targetDir = currentDir): Pr
   return uploaded
 }
 
+function showUnsupportedMessage(problems: string[]): void {
+  terminalWrapEl.replaceChildren()
+  const msgEl = document.createElement('div')
+  msgEl.className = 'unsupported-msg'
+  msgEl.textContent = `Unsupported browser: ${problems.join('; ')}`
+  terminalWrapEl.append(msgEl)
+}
+
 await initGhostty()
 
 const term = new Terminal({
@@ -205,7 +272,15 @@ term.onResize(({ cols, rows }) => {
   }
 })
 
+let syncStarted = false
+let sessionGen = 0
+
 async function startSession(): Promise<void> {
+  const myGen = ++sessionGen
+  if (worker && lastTimings) {
+    await callRpc({ method: 'fs:flush' }).catch(() => {})
+    if (sessionGen !== myGen) return
+  }
   if (workerAbort) {
     workerAbort.abort()
     workerAbort = null
@@ -234,19 +309,46 @@ async function startSession(): Promise<void> {
   const abort = new AbortController()
   workerAbort = abort
 
+  w.addEventListener('error', (ev) => {
+    if (worker !== w || sessionGen !== myGen) return
+    const message = ev.message || 'Worker failed to load'
+    statusEl.textContent = `error: ${message}`
+    readyReject(new Error(message))
+  })
+
   w.addEventListener('message', (event: MessageEvent<WorkerToMain>) => {
-    if (worker !== w) return
+    if (worker !== w || sessionGen !== myGen) return
     const msg = event.data
     if (!msg || typeof msg !== 'object') return
     switch (msg.type) {
       case 'boot:progress':
         statusEl.textContent = msg.stage
         break
+      case 'boot:unsupported':
+        lastSupport = msg.report
+        statusEl.textContent = 'unsupported'
+        showUnsupportedMessage(msg.problems)
+        readyReject(new Error(`Unsupported browser: ${msg.problems.join('; ')}`))
+        break
       case 'boot:ready':
+        lastSupport = {
+          ok: true,
+          wasm: true,
+          bigint: true,
+          jspi: true,
+          memory64: false,
+          problems: [],
+        }
         lastTimings = msg.timings
         statusEl.textContent = `ready (${msg.timings.spawnedMs} ms)`
         void refreshSidebar()
         readyResolve(msg.timings)
+        if (!syncStarted) {
+          syncStarted = true
+          void syncController.start()
+        } else {
+          void syncController.syncNow()
+        }
         break
       case 'pty:first-output':
         if (lastTimings) {
@@ -271,6 +373,9 @@ async function startSession(): Promise<void> {
       case 'fs:changed':
         void refreshSidebar()
         break
+      case 'fs:persisted':
+        syncController.notifyLocalPersisted()
+        break
       case 'log':
         console.debug('[sh-vm]', msg.message)
         break
@@ -286,10 +391,23 @@ async function startSession(): Promise<void> {
   })
 
   await relayWorker(w, { unregisterSignal: abort.signal })
+  if (worker !== w || sessionGen !== myGen) return
   statusEl.textContent = 'booting'
   fitAddon.fit()
   sendWorker({ type: 'boot', cols: term.cols, rows: term.rows })
 }
+
+accountBtn.addEventListener('click', () => {
+  if (syncController.getState().accountName) {
+    void syncController.logout()
+  } else {
+    void syncController.login()
+  }
+})
+
+unlockBtn.addEventListener('click', () => {
+  void syncController.unlock()
+})
 
 toggleSidebarBtn.addEventListener('click', () => {
   const collapsed = sidebarEl.classList.toggle('collapsed')
@@ -368,11 +486,31 @@ terminalWrapEl.addEventListener('drop', (ev) => {
   }
 })
 
+const flushBeforeHide = (): void => {
+  if (!worker || !lastTimings) return
+  void callRpc({ method: 'fs:flush' }).catch(() => {})
+  if (syncController.getState().accountName) {
+    void syncController.syncNow()
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    flushBeforeHide()
+  }
+})
+
+window.addEventListener('pagehide', flushBeforeHide)
+
 declare global {
   interface Window {
     __shSpike: {
       waitForReady: () => Promise<BootTimings>
+      waitForBroker: () => Promise<boolean>
+      waitForNetReady: () => Promise<boolean>
       getTimings: () => BootTimings | null
+      getSupport: () => SupportReport | null
+      getSyncState: () => SyncState
       getPtyTranscript: () => string
       clearPtyTranscript: () => void
       writeInput: (data: string) => void
@@ -382,6 +520,8 @@ declare global {
       listFiles: (path?: string) => Promise<FsEntryInfo[]>
       writeHostFile: (path: string, content: Uint8Array | string, mode?: number) => Promise<boolean>
       readHostFile: (path: string) => Promise<Uint8Array>
+      chmodHostFile: (path: string, mode: number) => Promise<boolean>
+      flushFs: () => Promise<FlushResult>
       refreshSidebar: () => Promise<FsEntryInfo[]>
     }
   }
@@ -389,7 +529,11 @@ declare global {
 
 window.__shSpike = {
   waitForReady: () => readyPromise,
+  waitForBroker: () => apiWithin('verify').then(() => true),
+  waitForNetReady: () => callRpc<boolean>({ method: 'net:ready' }),
   getTimings: () => lastTimings,
+  getSupport: () => lastSupport,
+  getSyncState: () => syncController.getState(),
   getPtyTranscript: () => ptyTranscript,
   clearPtyTranscript: () => {
     ptyTranscript = ''
@@ -410,6 +554,8 @@ window.__shSpike = {
     return callRpc<boolean>({ method: 'fs:write', path, data: bytes, mode }, [bytes.buffer])
   },
   readHostFile: (path: string) => callRpc<Uint8Array>({ method: 'fs:read', path }),
+  chmodHostFile: (path: string, mode: number) => callRpc<boolean>({ method: 'fs:chmod', path, mode }),
+  flushFs: () => callRpc<FlushResult>({ method: 'fs:flush' }),
   refreshSidebar: () => refreshSidebar(),
 }
 
