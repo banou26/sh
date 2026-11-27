@@ -1,4 +1,4 @@
-import { createReadStream, statSync } from 'node:fs'
+import { createReadStream, existsSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join, resolve } from 'node:path'
 
@@ -11,6 +11,10 @@ const coiHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
   'Cross-Origin-Resource-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
 }
 
 const DISTRO_FILE_RE = /^[a-z0-9]+(?:-([0-9a-f]{16}))?\.(?:erofs|ext4)$/
@@ -18,7 +22,10 @@ const DISTRO_FILE_RE = /^[a-z0-9]+(?:-([0-9a-f]{16}))?\.(?:erofs|ext4)$/
 const matchesEtag = (value: string, etag: string): boolean =>
   value.trim() === '*' || value.split(',').some((token) => token.trim().replace(/^W\//, '') === etag)
 
-const createDistroRangeMiddleware = (distrosDir: string) => {
+const resolveDistroDir = (dirs: string[]): string =>
+  dirs.find((dir) => existsSync(dir)) ?? dirs[0]
+
+const createDistroRangeMiddleware = (distrosDirs: string[]) => {
   return (req: IncomingMessage, res: ServerResponse, next: () => void): void => {
     const pathname = (req.url ?? '').split('?')[0] ?? ''
     if (!pathname.startsWith('/distros/')) {
@@ -34,7 +41,7 @@ const createDistroRangeMiddleware = (distrosDir: string) => {
       res.end(`no distro image ${name}\n`)
       return
     }
-    const file = join(distrosDir, name)
+    const file = join(resolveDistroDir(distrosDirs), name)
     let size = -1
     let mtime = new Date(0)
     try {
@@ -110,18 +117,59 @@ const createDistroRangeMiddleware = (distrosDir: string) => {
   }
 }
 
+const applyHeadersOnWriteHead = (res: ServerResponse, extra: Record<string, string>): void => {
+  for (const [k, v] of Object.entries(extra)) {
+    res.setHeader(k, v)
+  }
+  const origWriteHead = res.writeHead.bind(res)
+  res.writeHead = ((statusCode: number, statusMessageOrHeaders?: unknown, maybeHeaders?: unknown) => {
+    for (const [k, v] of Object.entries(extra)) {
+      if (!res.hasHeader(k)) res.setHeader(k, v)
+    }
+    if (typeof statusMessageOrHeaders === 'object' && statusMessageOrHeaders !== null) {
+      return origWriteHead(statusCode, { ...extra, ...(statusMessageOrHeaders as Record<string, string>) })
+    }
+    if (typeof maybeHeaders === 'object' && maybeHeaders !== null) {
+      return origWriteHead(statusCode, statusMessageOrHeaders as string, {
+        ...extra,
+        ...(maybeHeaders as Record<string, string>),
+      })
+    }
+    return origWriteHead(statusCode, statusMessageOrHeaders as never, maybeHeaders as never)
+  }) as typeof res.writeHead
+}
+
 const shPlugins = (): Plugin[] => [
   {
     name: 'sh-broker-frame',
     transformIndexHtml: () => [{ tag: 'script', children: brokerFrameScript, injectTo: 'body-prepend' }],
   },
   {
-    name: 'sh-distro-range',
+    name: 'sh-coi-headers',
     configureServer(server) {
-      server.middlewares.use(createDistroRangeMiddleware(resolve('public/distros')))
+      server.middlewares.use((_req, res, next) => {
+        applyHeadersOnWriteHead(res, coiHeaders)
+        next()
+      })
     },
     configurePreviewServer(server) {
-      server.middlewares.use(createDistroRangeMiddleware(resolve('public/distros')))
+      server.middlewares.use((req, res, next) => {
+        const pathname = (req.url ?? '').split('?')[0] ?? ''
+        const extra = pathname.startsWith('/assets/')
+          ? { ...coiHeaders, 'Cache-Control': 'public, max-age=31536000, immutable' }
+          : coiHeaders
+        applyHeadersOnWriteHead(res, extra)
+        next()
+      })
+    },
+  },
+  {
+    name: 'sh-distro-range',
+    configureServer(server) {
+      server.middlewares.use(createDistroRangeMiddleware([resolve('public/distros')]))
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(createDistroRangeMiddleware([resolve('build/distros'), resolve('public/distros')]))
     },
   },
 ]
@@ -150,11 +198,19 @@ export default defineConfig({
     dedupe: ['@fkn/lib', 'osra'],
   },
   optimizeDeps: {
-    include: ['@fkn/lib', '@fkn/lib/net', '@fkn/lib/dns'],
+    include: [
+      '@fkn/lib',
+      '@fkn/lib/account',
+      '@fkn/lib/api',
+      '@fkn/lib/cloud/fs',
+      '@fkn/lib/dns',
+      '@fkn/lib/net',
+    ],
     exclude: ['unkernel', 'ghostty-web'],
   },
   build: {
     target: 'esnext',
+    outDir: 'build',
   },
   worker: {
     format: 'es',

@@ -5,13 +5,19 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/banou26/sh.git"
+  },
   "scripts": {
     "fetch-distro": "node scripts/fetch-distro.mjs",
     "dev": "vite --host 127.0.0.1 --port 4590",
-    "build": "vite build",
+    "build": "npm run fetch-distro && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4590 --strictPort",
     "typecheck": "tsc --noEmit",
-    "verify:spike": "node scripts/verify-spike.mjs"
+    "test": "vitest run",
+    "verify:spike": "node scripts/verify-spike.mjs",
+    "verify:browsers": "node scripts/verify-browsers.mjs"
   },
   "dependencies": {
     "@fkn/lib": "^0.9.88",
@@ -20,8 +26,10 @@
   },
   "devDependencies": {
     "@types/node": "^25.9.5",
+    "playwright": "^1.65.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
-    "vite-plugin-node-polyfills": "^0.28.0"
+    "vite-plugin-node-polyfills": "^0.28.0",
+    "vitest": "^4.1.4"
   }
 }

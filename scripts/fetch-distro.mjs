@@ -29,9 +29,13 @@ async function fetchBuffer(name) {
     return Buffer.from(await res.arrayBuffer())
   } catch (err) {
     const tmpFile = resolve(outDir, `${name}.gh-tmp`)
-    execFileSync('gh', ['release', 'download', tag, '--repo', 'pithings/unkernel', '--pattern', name, '--output', tmpFile, '--clobber'], {
-      stdio: 'inherit',
-    })
+    try {
+      execFileSync('gh', ['release', 'download', tag, '--repo', 'pithings/unkernel', '--pattern', name, '--output', tmpFile, '--clobber'], {
+        stdio: 'inherit',
+      })
+    } catch {
+      throw err
+    }
     const buf = await readFile(tmpFile)
     await rename(tmpFile, resolve(outDir, name))
     return buf
