@@ -13,6 +13,7 @@ import type {
   ExecStringResult,
   FlushResult,
   FsEntryInfo,
+  IpTunnelStatus,
   MainToWorker,
   RpcRequestPayload,
   StringExecOptions,
@@ -124,7 +125,17 @@ const syncController = createCloudSyncController(createFknCloudPort(), {
   },
 })
 
-syncController.onStateChange(renderSyncState)
+let lastSignedIn = syncController.getState().accountName !== null
+syncController.onStateChange((sync) => {
+  renderSyncState(sync)
+  const signedIn = sync.accountName !== null
+  if (signedIn !== lastSignedIn) {
+    lastSignedIn = signedIn
+    if (worker) {
+      sendWorker({ type: 'net:account-changed', signedIn })
+    }
+  }
+})
 renderSyncState(syncController.getState())
 
 async function refreshSidebar(): Promise<FsEntryInfo[]> {
@@ -511,6 +522,7 @@ declare global {
       waitForReady: () => Promise<BootTimings>
       waitForBroker: () => Promise<boolean>
       waitForNetReady: () => Promise<boolean>
+      getNetStatus: () => Promise<IpTunnelStatus>
       getTimings: () => BootTimings | null
       getSupport: () => SupportReport | null
       getSyncState: () => SyncState
@@ -534,6 +546,7 @@ window.__shSpike = {
   waitForReady: () => readyPromise,
   waitForBroker: () => apiWithin('verify').then(() => true),
   waitForNetReady: () => callRpc<boolean>({ method: 'net:ready' }),
+  getNetStatus: () => callRpc<IpTunnelStatus>({ method: 'net:status' }),
   getTimings: () => lastTimings,
   getSupport: () => lastSupport,
   getSyncState: () => syncController.getState(),

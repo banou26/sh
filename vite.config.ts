@@ -205,6 +205,7 @@ export default defineConfig({
       '@fkn/lib/cloud/fs',
       '@fkn/lib/dgram',
       '@fkn/lib/dns',
+      '@fkn/lib/ip',
       '@fkn/lib/net',
     ],
     exclude: ['unkernel', 'ghostty-web'],

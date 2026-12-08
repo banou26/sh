@@ -20,7 +20,7 @@
     "verify:browsers": "node scripts/verify-browsers.mjs"
   },
   "dependencies": {
-    "@fkn/lib": "^0.9.88",
+    "@fkn/lib": "^0.9.95",
     "ghostty-web": "^0.4.0",
     "unkernel": "0.2.0-261126-fd204d3"
   },

@@ -1,5 +1,8 @@
 import type { ExecOptions, ExecResult, MemoryFsChange, SupportReport } from 'unkernel/web'
 import type { PersistedManifest } from './manifest.ts'
+import type { IpTunnelStatus } from './net-stack.ts'
+
+export type { IpTunnelStatus }
 
 export interface FsEntryInfo {
   name: string
@@ -59,6 +62,7 @@ export type RpcRequest =
   | { type: 'rpc'; id: number; method: 'fs:applyRemote'; merged: PersistedManifest; files: RemoteFilePayload[] }
   | { type: 'rpc'; id: number; method: 'fs:replaceRemote'; manifest: PersistedManifest; files: RemoteFilePayload[] }
   | { type: 'rpc'; id: number; method: 'net:ready' }
+  | { type: 'rpc'; id: number; method: 'net:status' }
   | { type: 'rpc'; id: number; method: 'exec'; cmd: string; args?: string[]; opts?: StringExecOptions }
   | { type: 'rpc'; id: number; method: 'shutdown' }
 
@@ -72,6 +76,7 @@ export type MainToWorker =
   | { type: 'boot'; cols: number; rows: number }
   | { type: 'pty:input'; data: string | Uint8Array }
   | { type: 'pty:resize'; cols: number; rows: number }
+  | { type: 'net:account-changed'; signedIn: boolean }
   | RpcRequest
 
 export type ExecStringResult = ExecResult<string>

@@ -162,6 +162,27 @@ async function assertNormalLinuxAndWireNet(page, label, { includeTcpDns = true }
 
   await page.evaluate(async () => await window.__shSpike.waitForNetReady())
 
+  const statusBefore = await page.evaluate(async () => await window.__shSpike.getNetStatus())
+  assert(
+    statusBefore.state === 'idle',
+    `${label} expected initial IP tunnel status idle, got ${JSON.stringify(statusBefore)}`,
+  )
+
+  const offLinkPing = await page.evaluate(async () => {
+    const t0 = performance.now()
+    const res = await window.__shSpike.exec('sh', ['-c', 'ping -c 1 -W 2 8.8.8.8'])
+    const status = await window.__shSpike.getNetStatus()
+    return { ...res, ms: Math.round(performance.now() - t0), status }
+  })
+  assert(
+    (offLinkPing.status.state === 'blocked' &&
+      offLinkPing.status.blockedReason === 'signed-out' &&
+      offLinkPing.exitCode !== 0 &&
+      offLinkPing.ms < 10_000) ||
+      (offLinkPing.status.state === 'open' && offLinkPing.exitCode === 0),
+    `${label} off-link IP tunnel ping check failed: ${JSON.stringify(offLinkPing)}`,
+  )
+
   const wireDns = await page.evaluate(async () => {
     const t0 = performance.now()
     const res = await window.__shSpike.exec('sh', [
@@ -586,9 +607,11 @@ async function runRealSafari(baseUrl) {
           const check = await window.__shSpike.exec('sh', ['-c', 'cat /home/user/files/safari.txt && printf ":" && stat -c %a /home/user/files/safari.txt']);
           const linuxCheck = await window.__shSpike.exec('sh', ['-c', 'sysctl -n net.ipv4.ping_group_range && ping -c 1 -s 2000 -W 2 10.0.2.2 && traceroute -n -m 1 -w 1 8.8.8.8']);
           await window.__shSpike.waitForNetReady();
+          const offLinkPing = await window.__shSpike.exec('sh', ['-c', 'ping -c 1 -W 2 8.8.8.8']);
+          const netStatus = await window.__shSpike.getNetStatus();
           const wireDns = await window.__shSpike.exec('sh', ['-c', 'nslookup -type=TXT example.com && nslookup -type=AAAA example.com 8.8.8.8']);
           const http = await window.__shSpike.exec('sh', ['-c', 'out=$(wget -qO- http://example.com) && printf "%s\\n" "$out" | head -n 5']);
-          done({ ok: true, check, linuxCheck, wireDns, http });
+          done({ ok: true, check, linuxCheck, offLinkPing, netStatus, wireDns, http });
         } catch (err) {
           done({ ok: false, error: String(err) });
         }
@@ -607,6 +630,10 @@ async function runRealSafari(baseUrl) {
         afterReload.linuxCheck.exitCode === 0 &&
         afterReload.linuxCheck.stdout.includes('2008 bytes from 10.0.2.2') &&
         afterReload.linuxCheck.stdout.includes('1  10.0.2.2') &&
+        ((afterReload.netStatus.state === 'blocked' &&
+          afterReload.netStatus.blockedReason === 'signed-out' &&
+          afterReload.offLinkPing.exitCode !== 0) ||
+          (afterReload.netStatus.state === 'open' && afterReload.offLinkPing.exitCode === 0)) &&
         afterReload.wireDns.exitCode === 0 &&
         afterReload.wireDns.stdout.includes('8.8.8.8') &&
         afterReload.http.exitCode === 0 &&

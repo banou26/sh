@@ -4,6 +4,7 @@ import { checkSupport, createKernel, MemoryFs, type KernelInstance, type Pty } f
 import { fetchGuestBootstrapAssets, initGuestEnvironment } from './guest-init.ts'
 import { normalizePath } from './manifest.ts'
 import { createFknNetStack, warmFknDataPlane } from './net-fkn.ts'
+import type { FknNetStack } from './net-stack.ts'
 import { OpfsStore } from './opfs-store.ts'
 import type {
   BootTimings,
@@ -26,6 +27,7 @@ const workspace = createWorkspaceEngine(memFs, opfs, {
 })
 
 let vm: KernelInstance | null = null
+let netStack: FknNetStack | null = null
 let pty: Pty | null = null
 let ptyWriteChain: Promise<void> = Promise.resolve()
 
@@ -70,22 +72,33 @@ async function bootVm(cols: number, rows: number): Promise<void> {
   const log = (message: string): void => post({ type: 'log', message })
   const bootstrapPromise = fetchGuestBootstrapAssets(log)
 
-  const kernel = await createKernel({
-    distro: '/distros/alpine.erofs',
-    net: createFknNetStack({ log }),
-    mounts: {
-      '/home/user/files': memFs,
-    },
-    memoryMiB: 512,
-    consoleSize: { cols, rows },
-    log,
-    onProgress: (p) => {
-      post({ type: 'boot:progress', stage: p.stage })
-      if (p.stage === 'compiled') {
-        compileMs = Math.round(p.ms)
-      }
-    },
-  })
+  netStack?.close()
+  const stack = createFknNetStack({ log })
+  netStack = stack
+
+  let kernel: KernelInstance
+  try {
+    kernel = await createKernel({
+      distro: '/distros/alpine.erofs',
+      net: stack,
+      mounts: {
+        '/home/user/files': memFs,
+      },
+      memoryMiB: 512,
+      consoleSize: { cols, rows },
+      log,
+      onProgress: (p) => {
+        post({ type: 'boot:progress', stage: p.stage })
+        if (p.stage === 'compiled') {
+          compileMs = Math.round(p.ms)
+        }
+      },
+    })
+  } catch (err) {
+    if (netStack === stack) netStack = null
+    stack.close()
+    throw err
+  }
 
   vm = kernel
   const kernelReadyMs = Math.round(performance.now() - bootStart)
@@ -187,6 +200,11 @@ async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<v
         await warmFknDataPlane()
         result = true
         break
+      case 'net:status':
+        result = netStack
+          ? netStack.getIpTunnelStatus()
+          : { state: 'disabled', ipv4: null, mtu: null, blockedReason: null }
+        break
       case 'exec': {
         if (!vm) throw new Error('Kernel is not booted yet')
         result = await vm.exec(msg.cmd, msg.args, msg.opts)
@@ -195,6 +213,10 @@ async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<v
       case 'shutdown': {
         await workspace.flush()
         workspace.dispose()
+        if (netStack) {
+          netStack.close()
+          netStack = null
+        }
         if (vm) {
           await vm.stop({ code: 0, reason: 'reset' })
           vm = null
@@ -252,6 +274,10 @@ self.addEventListener('message', (event: MessageEvent<MainToWorker>) => {
     if (pty) {
       pty.resize(msg.cols, msg.rows)
     }
+    return
+  }
+  if (msg.type === 'net:account-changed') {
+    netStack?.onAccountChanged(msg.signedIn)
     return
   }
   if (msg.type === 'rpc') {

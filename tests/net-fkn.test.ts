@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ip4, ip4str, type IpTunnelEndReason } from '../src/net-stack.ts'
 
 const state = vi.hoisted(() => ({
   netSockets: [] as Array<EventEmitter & {
@@ -25,6 +26,65 @@ const state = vi.hoisted(() => ({
     setTTL: (ttl: number) => number
     close: () => void
   }>,
+  ipTunnels: [] as Array<{
+    ipv4: string
+    mtu: number
+    sent: Uint8Array[]
+    closed: boolean
+    closeCalls: number
+    deliver: (pkt: Uint8Array) => void
+  }>,
+}))
+
+vi.mock('@fkn/lib/ip', () => ({
+  openTunnel: vi.fn(async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    let resolveClosed!: (end: { reason: IpTunnelEndReason }) => void
+    const sent: Uint8Array[] = []
+    const rec = {
+      ipv4: '198.18.0.2',
+      mtu: 1500,
+      sent,
+      closed: false,
+      closeCalls: 0,
+      deliver: (pkt: Uint8Array) => {
+        if (!rec.closed) controller.enqueue(new Uint8Array(pkt))
+      },
+    }
+    state.ipTunnels.push(rec)
+    const finish = (reason: IpTunnelEndReason) => {
+      if (rec.closed) return
+      rec.closed = true
+      try {
+        controller.close()
+      } catch {}
+      resolveClosed({ reason })
+    }
+    return {
+      ipv4: rec.ipv4,
+      mtu: rec.mtu,
+      readable: new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c
+        },
+        cancel() {
+          finish('closed')
+        },
+      }),
+      send(pkt: Uint8Array) {
+        if (rec.closed) return false
+        sent.push(new Uint8Array(pkt))
+        return true
+      },
+      closed: new Promise<{ reason: IpTunnelEndReason }>((resolve) => {
+        resolveClosed = resolve
+      }),
+      close: async () => {
+        rec.closeCalls += 1
+        finish('closed')
+      },
+    }
+  }),
 }))
 
 vi.mock('@fkn/lib/dns', () => ({
@@ -92,12 +152,13 @@ vi.mock('@fkn/lib/dgram', () => ({
   }),
 }))
 
-import { createFknNetBackend, createFknUdpTransport } from '../src/net-fkn.ts'
+import { createFknIpTunnelTransport, createFknNetBackend, createFknNetStack, createFknUdpTransport } from '../src/net-fkn.ts'
 import { DNS_TCP_SENTINEL } from '../src/net-stack.ts'
 
 beforeEach(() => {
   state.netSockets.length = 0
   state.dgramSockets.length = 0
+  state.ipTunnels.length = 0
 })
 
 describe('net-fkn adapters', () => {
@@ -201,5 +262,52 @@ describe('net-fkn adapters', () => {
     transport.close?.()
     expect(s1.closed).toBe(true)
     expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('delegates createFknIpTunnelTransport and createFknNetStack off-link ICMP to @fkn/lib/ip', async () => {
+    const direct = createFknIpTunnelTransport()
+    const opened = await direct.openTunnel()
+    expect(opened.ipv4).toBe('198.18.0.2')
+    expect(opened.mtu).toBe(1500)
+    await opened.close()
+    expect(state.ipTunnels.length).toBe(1)
+    expect(state.ipTunnels[0]!.closeCalls).toBe(1)
+
+    const stack = createFknNetStack()
+    const frames: Uint8Array[] = []
+    stack.attach({
+      receiveFrame: (f: Uint8Array) => frames.push(new Uint8Array(f)),
+    } as never)
+
+    const icmpEcho = new Uint8Array([8, 0, 0xf7, 0xf9, 0, 1, 0, 1, 0xaa, 0xbb])
+    const eth = new Uint8Array(14 + 20 + icmpEcho.length)
+    eth.set([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02, 0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x08, 0x00], 0)
+    eth[14] = 0x45
+    const dv = new DataView(eth.buffer)
+    dv.setUint16(16, 20 + icmpEcho.length)
+    eth[22] = 64
+    eth[23] = 1
+    dv.setUint32(26, ip4('10.0.2.15'))
+    dv.setUint32(30, ip4('1.1.1.1'))
+    eth.set(icmpEcho, 34)
+
+    stack.send(eth)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(state.ipTunnels.length).toBe(2)
+    expect(state.ipTunnels[1]!.sent.length).toBe(1)
+    const sent = state.ipTunnels[1]!.sent[0]!
+    expect(ip4str(new DataView(sent.buffer).getUint32(12))).toBe('198.18.0.2')
+    expect(sent[8]).toBe(63)
+
+    const reply = new Uint8Array(sent)
+    const rdv = new DataView(reply.buffer)
+    rdv.setUint32(12, ip4('1.1.1.1'))
+    rdv.setUint32(16, ip4('198.18.0.2'))
+    reply[20] = 0
+    state.ipTunnels[1]!.deliver(reply)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(frames.length).toBe(1)
+    expect(ip4str(new DataView(frames[0]!.buffer).getUint32(30))).toBe('10.0.2.15')
+    stack.close()
   })
 })

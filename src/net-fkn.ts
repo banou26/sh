@@ -1,11 +1,13 @@
 import * as dgram from '@fkn/lib/dgram'
 import { lookup as dnsLookup } from '@fkn/lib/dns'
+import { openTunnel } from '@fkn/lib/ip'
 import * as net from '@fkn/lib/net'
 import type { NetBackend, NetConnection, NetConnectionEvents } from 'unkernel/web'
 
 import {
   DNS_TCP_SENTINEL,
   FknNetStack,
+  type IpTunnelTransport,
   type UdpSocketEvents,
   type UdpSocketHandle,
   type UdpTransport,
@@ -357,11 +359,19 @@ export function createFknUdpTransport(log?: (msg: string) => void): UdpTransport
   }
 }
 
-/** Build the complete `FknNetStack` wired with FKN WebVPN TCP, UDP, and DNS transports. */
+/** Create an `IpTunnelTransport` backed by `@fkn/lib/ip`'s on-demand WebVPN IPv4 tunnel. */
+export function createFknIpTunnelTransport(): IpTunnelTransport {
+  return {
+    openTunnel: () => openTunnel(),
+  }
+}
+
+/** Build the complete `FknNetStack` wired with FKN WebVPN TCP, UDP, DNS, and IP transports. */
 export function createFknNetStack(opts: { log?: (msg: string) => void } = {}): FknNetStack {
   return new FknNetStack({
     backend: createFknNetBackend(DEFAULT_DNS_UPSTREAMS),
     udp: createFknUdpTransport(opts.log),
+    ipTunnel: createFknIpTunnelTransport(),
     dnsUpstreams: DEFAULT_DNS_UPSTREAMS,
     log: opts.log,
   })
