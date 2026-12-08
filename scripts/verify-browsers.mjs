@@ -171,7 +171,12 @@ async function assertNormalLinuxAndWireNet(page, label, { includeTcpDns = true }
   const offLinkPing = await page.evaluate(async () => {
     const t0 = performance.now()
     const res = await window.__shSpike.exec('sh', ['-c', 'ping -c 1 -W 2 8.8.8.8'])
-    const status = await window.__shSpike.getNetStatus()
+    const deadline = Date.now() + 10_000
+    let status = await window.__shSpike.getNetStatus()
+    while (status.state === 'opening' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100))
+      status = await window.__shSpike.getNetStatus()
+    }
     return { ...res, ms: Math.round(performance.now() - t0), status }
   })
   assert(
@@ -608,7 +613,12 @@ async function runRealSafari(baseUrl) {
           const linuxCheck = await window.__shSpike.exec('sh', ['-c', 'sysctl -n net.ipv4.ping_group_range && ping -c 1 -s 2000 -W 2 10.0.2.2 && traceroute -n -m 1 -w 1 8.8.8.8']);
           await window.__shSpike.waitForNetReady();
           const offLinkPing = await window.__shSpike.exec('sh', ['-c', 'ping -c 1 -W 2 8.8.8.8']);
-          const netStatus = await window.__shSpike.getNetStatus();
+          const statusDeadline = Date.now() + 10000;
+          let netStatus = await window.__shSpike.getNetStatus();
+          while (netStatus.state === 'opening' && Date.now() < statusDeadline) {
+            await new Promise((r) => setTimeout(r, 100));
+            netStatus = await window.__shSpike.getNetStatus();
+          }
           const wireDns = await window.__shSpike.exec('sh', ['-c', 'nslookup -type=TXT example.com && nslookup -type=AAAA example.com 8.8.8.8']);
           const http = await window.__shSpike.exec('sh', ['-c', 'out=$(wget -qO- http://example.com) && printf "%s\\n" "$out" | head -n 5']);
           done({ ok: true, check, linuxCheck, offLinkPing, netStatus, wireDns, http });

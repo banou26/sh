@@ -125,15 +125,17 @@ const syncController = createCloudSyncController(createFknCloudPort(), {
   },
 })
 
-let lastSignedIn = syncController.getState().accountName !== null
+let lastAuthState = syncController.getState().authState
 syncController.onStateChange((sync) => {
   renderSyncState(sync)
-  const signedIn = sync.accountName !== null
-  if (signedIn !== lastSignedIn) {
-    lastSignedIn = signedIn
-    if (worker) {
-      sendWorker({ type: 'net:account-changed', signedIn })
-    }
+  if (sync.authState === 'unknown' || sync.authState === lastAuthState) return
+  const prevAuthState = lastAuthState
+  lastAuthState = sync.authState
+  if (!worker) return
+  if (sync.authState === 'signed-in') {
+    sendWorker({ type: 'net:account-changed', signedIn: true })
+  } else if (prevAuthState === 'signed-in') {
+    sendWorker({ type: 'net:account-changed', signedIn: false })
   }
 })
 renderSyncState(syncController.getState())

@@ -475,7 +475,7 @@ export function rewriteInboundIpv4(raw: Uint8Array, tunnelIp: number, guestIp: n
             dv.setUint16(ihl + 2, foldChecksum(sum16(pkt, ihl, totalLen - ihl)))
           } else {
             const oldIcmpCsum = dv.getUint16(ihl + 2)
-            const diffSum = (~oldIcmpCsum & 0xffff) + (~foldChecksum(beforeSum) & 0xffff) + sum16(pkt, qOff, totalLen - qOff)
+            const diffSum = (~oldIcmpCsum & 0xffff) + foldChecksum(beforeSum) + sum16(pkt, qOff, totalLen - qOff)
             dv.setUint16(ihl + 2, foldChecksum(diffSum))
           }
         }
@@ -643,6 +643,8 @@ export class FknNetStack extends NetStack {
   private ipPendingBytes = 0
   private readonly tunnelUdpPorts = new Map<number, number>()
   private readonly tunnelUdpFragPeers = new Map<string, number>()
+  private readonly tunnelIcmpEchoIds = new Map<number, number>()
+  private readonly tunnelIcmpFragPeers = new Map<string, number>()
   private readonly tunnelRawProtos = new Map<number, number>()
 
   private readonly reassembly = new Map<string, ReassemblyEntry>()
@@ -670,7 +672,7 @@ export class FknNetStack extends NetStack {
   onAccountChanged(signedIn: boolean): void {
     if (this.closed) return
     if (signedIn) {
-      if (this.ipRetryAfter !== Infinity) {
+      if (this.ipBlockedReason === 'signed-out') {
         this.ipBlockedReason = null
         this.ipRetryAfter = 0
         this.ipUnavailableBackoffMs = 0
@@ -681,8 +683,10 @@ export class FknNetStack extends NetStack {
     this.ipOpening = false
     this.closeActiveIpTunnel()
     this.drainIpPendingWithFallback()
-    this.ipBlockedReason = 'signed-out'
-    this.ipRetryAfter = Date.now() + this.ipSignedOutRetryMs
+    if (this.ipRetryAfter !== Infinity) {
+      this.ipBlockedReason = 'signed-out'
+      this.ipRetryAfter = Date.now() + this.ipSignedOutRetryMs
+    }
   }
 
   /** Inspect the current lifecycle state of the on-demand IP packet tunnel. */
@@ -843,6 +847,8 @@ export class FknNetStack extends NetStack {
     this.ipPendingBytes = 0
     this.tunnelUdpPorts.clear()
     this.tunnelUdpFragPeers.clear()
+    this.tunnelIcmpEchoIds.clear()
+    this.tunnelIcmpFragPeers.clear()
     this.tunnelRawProtos.clear()
 
     try {
@@ -1001,7 +1007,7 @@ export class FknNetStack extends NetStack {
     src: number,
   ): void {
     if (!this.udpTransport) {
-      this.emitIcmpErrorFromQuote(this.gw, src, ICMP_DEST_UNREACH, 3, quote)
+      this.emitIcmpErrorFromQuote(dst, src, ICMP_DEST_UNREACH, 3, quote)
       return
     }
 
@@ -1416,7 +1422,12 @@ export class FknNetStack extends NetStack {
     if (l4 >= packet.length) return
     const proto = packet[9]!
     const expiresAt = Date.now() + TUNNEL_FLOW_TTL_MS
-    if (proto === PROTO_UDP && packet.length >= l4 + UDP_HEADER_LEN) {
+    if (proto === PROTO_ICMP && packet.length >= l4 + ICMP_HEADER_LEN) {
+      if (packet[l4]! === ICMP_ECHO_REQUEST && packet[l4 + 1]! === 0) {
+        const echoId = (packet[l4 + 4]! << 8) | packet[l4 + 5]!
+        this.setBoundedExpiry(this.tunnelIcmpEchoIds, echoId, expiresAt)
+      }
+    } else if (proto === PROTO_UDP && packet.length >= l4 + UDP_HEADER_LEN) {
       const sport = (packet[l4]! << 8) | packet[l4 + 1]!
       this.setBoundedExpiry(this.tunnelUdpPorts, sport, expiresAt)
     } else if (proto !== PROTO_ICMP && proto !== PROTO_TCP) {
@@ -1591,7 +1602,20 @@ export class FknNetStack extends NetStack {
 
     if (proto === PROTO_TCP) return
     if (proto === PROTO_ICMP) {
-      if (fragOffset === 0 && totalLen > ihl && raw[ihl]! === ICMP_ECHO_REQUEST) {
+      if (fragOffset === 0) {
+        if (totalLen < ihl + ICMP_HEADER_LEN) return
+        const icmpType = raw[ihl]!
+        const icmpCode = raw[ihl + 1]!
+        const allowed =
+          isIcmpErrorType(icmpType) ||
+          (icmpType === ICMP_ECHO_REPLY &&
+            icmpCode === 0 &&
+            this.hasUnexpired(this.tunnelIcmpEchoIds, dv.getUint16(ihl + 4)))
+        if (!allowed) return
+        if (mf) {
+          this.setBoundedExpiry(this.tunnelIcmpFragPeers, `${src}:${ipId}`, Date.now() + TUNNEL_FLOW_TTL_MS)
+        }
+      } else if (!this.hasUnexpired(this.tunnelIcmpFragPeers, `${src}:${ipId}`)) {
         return
       }
     } else if (proto === PROTO_UDP) {

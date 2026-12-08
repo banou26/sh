@@ -1179,7 +1179,7 @@ describe('FknNetStack', () => {
       ipTunnel: { openTunnel },
       ipIdleTimeoutMs: 40,
       ipSignedOutRetryMs: 500,
-      ipCapacityRetryMs: 500,
+      ipCapacityRetryMs: 40,
       ipUnavailableBaseRetryMs: 25,
       ipUnavailableMaxRetryMs: 80,
     })
@@ -1209,7 +1209,7 @@ describe('FknNetStack', () => {
     expect(parseFrame(out[1]!).payload![0]).toBe(3)
     expect(parseFrame(out[1]!).payload![1]).toBe(2)
 
-    // 2) onAccountChanged(true) clears signed-out cooldown at once, then capacity blocks for cooldown.
+    // 2) onAccountChanged(true) clears signed-out cooldown at once, then capacity blocks for cooldown (M2: not bypassed by sign-in).
     mode = 'capacity'
     stack.onAccountChanged(true)
     expect(stack.getIpTunnelStatus()).toEqual({ state: 'idle', ipv4: null, mtu: null, blockedReason: null })
@@ -1217,13 +1217,17 @@ describe('FknNetStack', () => {
     await new Promise((r) => setTimeout(r, 15))
     expect(openTunnel).toHaveBeenCalledTimes(2)
     expect(stack.getIpTunnelStatus().blockedReason).toBe('capacity')
-
-    // 3) unavailable applies exponential backoff (25ms -> 50ms) and resets on open.
-    mode = 'unavailable'
     stack.onAccountChanged(true)
+    expect(stack.getIpTunnelStatus().blockedReason).toBe('capacity')
+
+    // 3) After capacity cooldown expires, unavailable applies exponential backoff (25ms -> 50ms) and resets on open.
+    await new Promise((r) => setTimeout(r, 45))
+    mode = 'unavailable'
     stack.send(buildEthIpv4({ src: '10.0.2.15', dst: '8.8.8.8', proto: 1, payload: buildIcmpEcho(1, 3, new Uint8Array([1])) }))
     await new Promise((r) => setTimeout(r, 10))
     expect(openTunnel).toHaveBeenCalledTimes(3)
+    expect(stack.getIpTunnelStatus().blockedReason).toBe('unavailable')
+    stack.onAccountChanged(true)
     expect(stack.getIpTunnelStatus().blockedReason).toBe('unavailable')
     await new Promise((r) => setTimeout(r, 30))
     stack.send(buildEthIpv4({ src: '10.0.2.15', dst: '8.8.8.8', proto: 1, payload: buildIcmpEcho(1, 4, new Uint8Array([1])) }))
@@ -1254,7 +1258,7 @@ describe('FknNetStack', () => {
     await new Promise((r) => setTimeout(r, 10))
     expect(stack.getIpTunnelStatus().blockedReason).toBe('unavailable')
 
-    // 6) 'denied' stays sticky across onAccountChanged(true).
+    // 6) 'denied' stays sticky across both onAccountChanged(false) and onAccountChanged(true) (M1).
     const sDenied = new FknNetStack({
       backend: noopBackend(),
       ipTunnel: {
@@ -1266,11 +1270,13 @@ describe('FknNetStack', () => {
     attachCapture(sDenied)
     sDenied.send(buildEthIpv4({ src: '10.0.2.15', dst: '8.8.8.8', proto: 1, payload: buildIcmpEcho(1, 1, new Uint8Array([1])) }))
     await new Promise((r) => setTimeout(r, 15))
+    sDenied.onAccountChanged(false)
+    expect(sDenied.getIpTunnelStatus()).toEqual({ state: 'blocked', ipv4: null, mtu: null, blockedReason: 'denied' })
     sDenied.onAccountChanged(true)
     expect(sDenied.getIpTunnelStatus()).toEqual({ state: 'blocked', ipv4: null, mtu: null, blockedReason: 'denied' })
     sDenied.close()
 
-    // 7) Close or sign-out during pending openTunnel() immediately closes the late-resolving tunnel (no leak).
+    // 7) Close and sign-out during pending openTunnel() both close the late-resolving tunnel immediately (M6).
     let lateHandle!: ReturnType<typeof makeMockIpTunnel>
     let resolveLate!: (h: IpTunnelHandle) => void
     const lateStack = new FknNetStack({
@@ -1290,7 +1296,249 @@ describe('FknNetStack', () => {
     await new Promise((r) => setTimeout(r, 15))
     expect(lateHandle.isClosed()).toBe(true)
     lateStack.close()
+
+    let resolveCloseRace!: (h: IpTunnelHandle) => void
+    const closeRaceStack = new FknNetStack({
+      backend: noopBackend(),
+      ipTunnel: {
+        openTunnel: () =>
+          new Promise<IpTunnelHandle>((resolve) => {
+            resolveCloseRace = resolve
+          }),
+      },
+    })
+    attachCapture(closeRaceStack)
+    closeRaceStack.send(buildEthIpv4({ src: '10.0.2.15', dst: '8.8.8.8', proto: 1, payload: buildIcmpEcho(2, 2, new Uint8Array([2])) }))
+    closeRaceStack.close()
+    const lateCloseHandle = makeMockIpTunnel('198.18.0.100', 1500)
+    resolveCloseRace(lateCloseHandle.handle)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(lateCloseHandle.isClosed()).toBe(true)
+
     stack.close()
+  })
+
+  it('keeps valid ICMP checksum on fragmented (mf=true) inbound ICMP error packets (B1 regression)', () => {
+    const quotePayload = new Uint8Array(40)
+    for (let i = 0; i < quotePayload.length; i++) quotePayload[i] = (i * 13 + 7) & 0xff
+    const quotedUdp = buildUdpWithChecksum('198.18.0.2', 41234, '1.1.1.1', 33435, quotePayload)
+    const quotedIp = buildEthIpv4({
+      src: '198.18.0.2',
+      dst: '1.1.1.1',
+      proto: 17,
+      ttl: 1,
+      payload: quotedUdp,
+    }).subarray(14)
+
+    const fullIcmpErr = new Uint8Array(8 + quotedIp.length)
+    fullIcmpErr[0] = 11
+    fullIcmpErr[1] = 0
+    fullIcmpErr.set(quotedIp, 8)
+    new DataView(fullIcmpErr.buffer).setUint16(2, onesComplementSum(fullIcmpErr, 0, fullIcmpErr.length))
+
+    // Fragment into frag0 (MF=1, first 40 bytes of ICMP error) and frag1 (MF=0, remaining bytes).
+    const frag0Raw = buildEthIpv4({
+      src: '198.18.0.1',
+      dst: '198.18.0.2',
+      proto: 1,
+      ipId: 700,
+      flagsFrag: 0x2000 | 0,
+      payload: fullIcmpErr.subarray(0, 40),
+    }).subarray(14)
+    const frag1Raw = buildEthIpv4({
+      src: '198.18.0.1',
+      dst: '198.18.0.2',
+      proto: 1,
+      ipId: 700,
+      flagsFrag: 40 >>> 3,
+      payload: fullIcmpErr.subarray(40),
+    }).subarray(14)
+
+    const out0 = rewriteInboundIpv4(frag0Raw, ip4('198.18.0.2'), ip4('10.0.2.15'))
+    const out1 = rewriteInboundIpv4(frag1Raw, ip4('198.18.0.2'), ip4('10.0.2.15'))
+    expect(out0).not.toBeNull()
+    expect(out1).not.toBeNull()
+
+    const reassembledIcmp = new Uint8Array(fullIcmpErr.length)
+    reassembledIcmp.set(out0!.subarray(20), 0)
+    reassembledIcmp.set(out1!.subarray(20), 40)
+    expect(onesComplementSum(reassembledIcmp, 0, reassembledIcmp.length)).toBe(0)
+  })
+
+  it('enforces inbound ICMP allowlist + echo ID match, rejects spoofed sources, and handles queue/option/sync-throw edges (I1, M6)', async () => {
+    const t0 = makeMockIpTunnel('198.18.0.2', 1500)
+    const stack = new FknNetStack({
+      backend: noopBackend(),
+      udp: new MockUdpTransport(),
+      ipTunnel: { openTunnel: async () => t0.handle },
+    })
+    const out = attachCapture(stack)
+
+    // Send outbound Echo Request with id=0x4242.
+    stack.send(
+      buildEthIpv4({
+        src: '10.0.2.15',
+        dst: '1.1.1.1',
+        proto: 1,
+        payload: buildIcmpEcho(0x4242, 1, new Uint8Array([1, 2, 3, 4])),
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 15))
+    expect(t0.sent.length).toBe(1)
+
+    // Unsolicited ICMP Timestamp Request (type 13) and Echo Reply with mismatched id must be dropped.
+    const timestampReq = new Uint8Array(20)
+    timestampReq[0] = 13
+    new DataView(timestampReq.buffer).setUint16(2, onesComplementSum(timestampReq, 0, timestampReq.length))
+    t0.deliver(buildEthIpv4({ src: '1.1.1.1', dst: '198.18.0.2', proto: 1, payload: timestampReq }).subarray(14))
+
+    const wrongIdReply = buildIcmpEcho(0x9999, 1, new Uint8Array([1, 2]))
+    wrongIdReply[0] = 0
+    new DataView(wrongIdReply.buffer).setUint16(2, 0)
+    new DataView(wrongIdReply.buffer).setUint16(2, onesComplementSum(wrongIdReply, 0, wrongIdReply.length))
+    t0.deliver(buildEthIpv4({ src: '1.1.1.1', dst: '198.18.0.2', proto: 1, payload: wrongIdReply }).subarray(14))
+
+    // Stray ICMP non-zero fragment without frag0 must be dropped.
+    t0.deliver(
+      buildEthIpv4({
+        src: '1.1.1.1',
+        dst: '198.18.0.2',
+        proto: 1,
+        ipId: 912,
+        flagsFrag: 16 >>> 3,
+        payload: new Uint8Array(16),
+      }).subarray(14),
+    )
+
+    // Spoofed sources (10.0.2.5, 127.0.0.1) and wrong dst (198.18.0.99) must be dropped by handleInboundIpPacket.
+    const goodEcho = buildIcmpEcho(0x4242, 1, new Uint8Array([1, 2, 3, 4]))
+    goodEcho[0] = 0
+    new DataView(goodEcho.buffer).setUint16(2, 0)
+    new DataView(goodEcho.buffer).setUint16(2, onesComplementSum(goodEcho, 0, goodEcho.length))
+    t0.deliver(buildEthIpv4({ src: '10.0.2.5', dst: '198.18.0.2', proto: 1, payload: goodEcho }).subarray(14))
+    t0.deliver(buildEthIpv4({ src: '127.0.0.1', dst: '198.18.0.2', proto: 1, payload: goodEcho }).subarray(14))
+    t0.deliver(buildEthIpv4({ src: '1.1.1.1', dst: '198.18.0.99', proto: 1, payload: goodEcho }).subarray(14))
+
+    await new Promise((r) => setTimeout(r, 15))
+    expect(out.length).toBe(0)
+
+    // Matching Echo Reply id=0x4242 passes.
+    t0.deliver(buildEthIpv4({ src: '1.1.1.1', dst: '198.18.0.2', proto: 1, payload: goodEcho }).subarray(14))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(out.length).toBe(1)
+    expect(parseFrame(out[0]!).payload![0]).toBe(0)
+    stack.close()
+
+    // Copy IPv4 options (0x83 strict/loose copy bit) onto subsequent fragments, stripping non-copy options (0x44).
+    const pktWithOpts = new Uint8Array(32 + 24)
+    pktWithOpts[0] = 0x48
+    const odv = new DataView(pktWithOpts.buffer)
+    odv.setUint16(2, pktWithOpts.length)
+    odv.setUint16(4, 321)
+    pktWithOpts[8] = 64
+    pktWithOpts[9] = 1
+    odv.setUint32(12, ip4('10.0.2.15'))
+    odv.setUint32(16, ip4('1.1.1.1'))
+    // Option A: type 0x82 (copied bit set), len 3; Option B: type 0x44 (not copied), len 4; plus NOP/EOOL padding.
+    pktWithOpts.set([0x82, 3, 0xaa, 0x44, 4, 0x11, 0x22, 1, 0, 0, 0, 0], 20)
+    pktWithOpts.set(buildIcmpEcho(1, 1, new Uint8Array(16).fill(0x5a)), 32)
+    const fragRes = rewriteOutboundIpv4(pktWithOpts, 63, ip4('198.18.0.2'), 48)
+    expect(fragRes?.kind).toBe('packets')
+    if (fragRes?.kind === 'packets') {
+      expect(fragRes.packets.length).toBeGreaterThan(1)
+      expect((fragRes.packets[0]![0]! & 0x0f) * 4).toBe(32)
+      expect((fragRes.packets[1]![0]! & 0x0f) * 4).toBe(24)
+      expect(fragRes.packets[1]!.subarray(20, 24)).toEqual(new Uint8Array([0x82, 3, 0xaa, 0]))
+    }
+
+    // Pending pre-open IP queue caps at 64 packets and synchronous openTunnel throws trigger fallback.
+    const tCap = makeMockIpTunnel('198.18.0.5', 1500)
+    let resolveCap!: (h: IpTunnelHandle) => void
+    const capStack = new FknNetStack({
+      backend: noopBackend(),
+      ipTunnel: {
+        openTunnel: () =>
+          new Promise<IpTunnelHandle>((resolve) => {
+            resolveCap = resolve
+          }),
+      },
+    })
+    attachCapture(capStack)
+    for (let seq = 0; seq < 70; seq++) {
+      capStack.send(buildEthIpv4({ src: '10.0.2.15', dst: '1.1.1.1', proto: 1, payload: buildIcmpEcho(7, seq, new Uint8Array([1])) }))
+    }
+    resolveCap(tCap.handle)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(tCap.sent.length).toBe(64)
+    expect(new DataView(tCap.sent[0]!.buffer).getUint16(26)).toBe(6)
+    expect(new DataView(tCap.sent[63]!.buffer).getUint16(26)).toBe(69)
+    capStack.close()
+
+    // Byte cap (256 KiB): 20 unfragmented 16,412-byte packets retain only the newest 15 (<= 262,144 bytes).
+    const tByteCap = makeMockIpTunnel('198.18.0.6', 1500)
+    let resolveByteCap!: (h: IpTunnelHandle) => void
+    const byteCapStack = new FknNetStack({
+      backend: noopBackend(),
+      ipTunnel: {
+        openTunnel: () =>
+          new Promise<IpTunnelHandle>((resolve) => {
+            resolveByteCap = resolve
+          }),
+      },
+    })
+    attachCapture(byteCapStack)
+    for (let seq = 0; seq < 20; seq++) {
+      byteCapStack.send(
+        buildEthIpv4({
+          src: '10.0.2.15',
+          dst: '1.1.1.1',
+          proto: 1,
+          ipId: 500 + seq,
+          payload: buildIcmpEcho(9, seq, new Uint8Array(16384)),
+        }),
+      )
+    }
+    resolveByteCap(tByteCap.handle)
+    await new Promise((r) => setTimeout(r, 15))
+    const sentIpIds = new Set(tByteCap.sent.map((pkt) => (pkt[4]! << 8) | pkt[5]!))
+    expect(sentIpIds.size).toBe(15)
+    expect(sentIpIds.has(500)).toBe(false)
+    expect(sentIpIds.has(519)).toBe(true)
+    byteCapStack.close()
+
+    // M5: without UdpTransport, Port Unreachable for off-link UDP originates from dst (preserving hop IP).
+    const noUdpStack = new FknNetStack({ backend: noopBackend() })
+    const noUdpOut = attachCapture(noUdpStack)
+    noUdpStack.send(
+      buildEthIpv4({
+        src: '10.0.2.15',
+        dst: '8.8.8.8',
+        proto: 17,
+        ttl: 64,
+        payload: buildUdp(40100, 33434, new Uint8Array([1])),
+      }),
+    )
+    expect(noUdpOut.length).toBe(1)
+    expect(parseFrame(noUdpOut[0]!).src).toBe('8.8.8.8')
+    expect(parseFrame(noUdpOut[0]!).payload![1]).toBe(3)
+    noUdpStack.close()
+
+    const syncThrowStack = new FknNetStack({
+      backend: noopBackend(),
+      ipTunnel: {
+        openTunnel: () => {
+          throw Object.assign(new Error('sync signed-out'), { code: 'signed-out' })
+        },
+      },
+    })
+    const syncOut = attachCapture(syncThrowStack)
+    syncThrowStack.send(buildEthIpv4({ src: '10.0.2.15', dst: '1.1.1.1', proto: 1, payload: buildIcmpEcho(8, 1, new Uint8Array([1])) }))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(syncThrowStack.getIpTunnelStatus().blockedReason).toBe('signed-out')
+    expect(syncOut.length).toBe(1)
+    expect(parseFrame(syncOut[0]!).payload![0]).toBe(3)
+    expect(parseFrame(syncOut[0]!).payload![1]).toBe(13)
+    syncThrowStack.close()
   })
 
   it('explicitly advertises MTU 1500 via DHCP Option 26 by default', () => {

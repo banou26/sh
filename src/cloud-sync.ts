@@ -12,8 +12,11 @@ import type { FlushResult, RemoteFilePayload } from './protocol.ts'
 
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'locked' | 'offline' | 'error'
 
+export type AuthState = 'unknown' | 'signed-in' | 'signed-out'
+
 export interface SyncState {
   status: SyncStatus
+  authState: AuthState
   accountName: string | null
   error: string | null
 }
@@ -184,7 +187,7 @@ export function createCloudSyncController(
   port: CloudStoragePort,
   local: LocalFsBridge,
 ): CloudSyncController {
-  let state: SyncState = { status: 'local', accountName: null, error: null }
+  let state: SyncState = { status: 'local', authState: 'unknown', accountName: null, error: null }
   const listeners = new Set<(s: SyncState) => void>()
 
   let started = false
@@ -222,6 +225,7 @@ export function createCloudSyncController(
     const merged: SyncState = { ...state, ...next }
     if (
       merged.status === state.status &&
+      merged.authState === state.authState &&
       merged.accountName === state.accountName &&
       merged.error === state.error
     ) {
@@ -238,7 +242,7 @@ export function createCloudSyncController(
   const refreshAccountName = async (): Promise<string | null> => {
     const info = await port.accountInfo().catch(() => null)
     const name = info?.name ?? null
-    setState({ accountName: name })
+    setState({ accountName: name, ...(name ? { authState: 'signed-in' } : {}) })
     return name
   }
 
@@ -277,13 +281,14 @@ export function createCloudSyncController(
       const availability = await port.cloudAvailability().catch(() => 'unknown' as const)
       if (availability === 'disconnected') {
         clearPollTimer()
-        setState({ status: 'local', accountName: null, error: null })
+        setState({ status: 'local', authState: 'signed-out', accountName: null, error: null })
         return state
       }
       if (availability === 'unknown') {
         const info = await port.accountInfo().catch(() => null)
         setState({
           status: info ? 'offline' : 'local',
+          authState: info ? 'signed-in' : 'unknown',
           accountName: info?.name ?? null,
           error: null,
         })
@@ -293,7 +298,7 @@ export function createCloudSyncController(
       }
 
       await refreshAccountName()
-      setState({ status: 'syncing', error: null })
+      setState({ status: 'syncing', authState: 'signed-in', error: null })
 
       try {
         ensureSameAccount()
@@ -448,7 +453,7 @@ export function createCloudSyncController(
         }
         if (isNotConnectedError(err)) {
           clearPollTimer()
-          setState({ status: 'local', accountName: null, error: null })
+          setState({ status: 'local', authState: 'signed-out', accountName: null, error: null })
           return state
         }
         if (isOfflineError(err)) {
@@ -466,6 +471,7 @@ export function createCloudSyncController(
     dirty = false
     setState({
       status: info ? 'error' : 'local',
+      authState: info ? 'signed-in' : state.authState,
       accountName: info?.name ?? null,
       error: info ? 'Account changed during sync' : null,
     })
@@ -574,6 +580,7 @@ export function createCloudSyncController(
       if (!ok) return
       accountEpoch++
       pendingAccountSwitch = true
+      setState({ authState: 'signed-in' })
       await refreshAccountName()
       await syncNow()
     },
@@ -582,7 +589,7 @@ export function createCloudSyncController(
       accountEpoch++
       pendingAccountSwitch = false
       clearPollTimer()
-      setState({ status: 'local', accountName: null, error: null })
+      setState({ status: 'local', authState: 'signed-out', accountName: null, error: null })
     },
     async unlock(): Promise<void> {
       const ok = await port.unlock().catch(() => false)

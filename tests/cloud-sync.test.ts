@@ -276,7 +276,17 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
 
     await ctrl.logout()
     expect(ctrl.getState().status).toBe('local')
+    expect(ctrl.getState().authState).toBe('signed-out')
     expect(ctrl.getState().accountName).toBeNull()
+
+    cloud.availability = 'unknown'
+    cloud.accountName = null
+    await ctrl.syncNow()
+    expect(ctrl.getState().authState).toBe('unknown')
+
+    cloud.availability = 'disconnected'
+    await ctrl.syncNow()
+    expect(ctrl.getState().authState).toBe('signed-out')
 
     ctrl.stop()
     dev.engine.dispose()
