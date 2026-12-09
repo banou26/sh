@@ -1,6 +1,6 @@
 {
   "name": "@banou/sh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-browser Linux shell with FKN WebVPN networking, synced 9p storage, and local folder mounts.",
   "type": "module",
   "license": "MIT",
