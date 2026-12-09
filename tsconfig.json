@@ -6,11 +6,12 @@
     "lib": ["ESNext", "DOM", "DOM.Iterable", "WebWorker"],
     "strict": true,
     "noEmit": true,
+    "allowJs": true,
     "allowImportingTsExtensions": true,
     "types": ["vite/client"],
     "skipLibCheck": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src", "scripts", "tests", "vite.config.ts"]
+  "include": ["src", "scripts", "tests", "vite.config.ts", "vite.package.config.ts"]
 }

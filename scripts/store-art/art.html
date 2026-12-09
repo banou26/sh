@@ -1,0 +1,117 @@
+<!doctype html>
+<!--
+  Composes sh's fkn.app store background (3840x1240, no text) and cover (600x900): ?format=background or ?format=cover.
+  scripts/store-art.mjs passes captured terminal screenshots to compose() and captures the result.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {
+    margin: 0;
+    overflow: hidden;
+    background: #0d1014;
+  }
+  body {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  }
+  .backdrop {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    gap: 12px;
+  }
+  .backdrop img {
+    display: block;
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    object-fit: cover;
+    object-position: top left;
+    opacity: 0.42;
+  }
+  .shade {
+    position: absolute;
+    inset: 0;
+  }
+  .marks {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .marks img {
+    display: block;
+    width: 300px;
+    height: 300px;
+    filter: drop-shadow(0 24px 48px rgba(0, 0, 0, 0.65));
+  }
+
+  [data-format='background'] .shade {
+    background:
+      radial-gradient(ellipse 1400px 620px at 50% 50%, rgba(13, 16, 20, 0.96), rgba(13, 16, 20, 0.88) 42%, rgba(13, 16, 20, 0.54) 80%, rgba(13, 16, 20, 0.45)),
+      linear-gradient(90deg, rgba(13, 16, 20, 0.75), rgba(13, 16, 20, 0) 20%, rgba(13, 16, 20, 0) 80%, rgba(13, 16, 20, 0.75));
+  }
+
+  [data-format='cover'] .backdrop {
+    inset: 0 0 auto;
+    height: 600px;
+  }
+  [data-format='cover'] .backdrop img {
+    opacity: 0.52;
+  }
+  [data-format='cover'] .shade {
+    background: linear-gradient(180deg, rgba(13, 16, 20, 0.25) 0%, rgba(13, 16, 20, 0.65) 38%, #0d1014 62%);
+  }
+  [data-format='cover'] .marks {
+    flex-direction: column;
+    justify-content: flex-start;
+    gap: 36px;
+    padding-top: 492px;
+  }
+  [data-format='cover'] .marks img {
+    width: 176px;
+    height: 176px;
+  }
+  .word {
+    display: none;
+    margin: 0;
+    color: #e6edf3;
+    font-size: 76px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1;
+  }
+  [data-format='cover'] .word {
+    display: block;
+  }
+</style>
+</head>
+<body>
+<div class="backdrop"></div>
+<div class="shade"></div>
+<div class="marks">
+  <img src="../../public/sh.svg" alt="">
+  <p class="word">sh</p>
+</div>
+<script>
+  const format = new URLSearchParams(location.search).get('format') === 'cover' ? 'cover' : 'background'
+  document.body.dataset.format = format
+
+  window.compose = async (srcs) => {
+    const backdrop = document.querySelector('.backdrop')
+    backdrop.replaceChildren()
+    for (const src of srcs) {
+      const image = new Image()
+      image.src = src
+      backdrop.append(image)
+    }
+    await Promise.all([...document.images].map((image) => image.decode()))
+  }
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 build/
+fkn.json
 public/distros/*.erofs
 public/distros/*.apk
 public/distros/distros.json

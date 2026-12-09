@@ -1,33 +1,70 @@
 {
-  "name": "@fkn/sh",
-  "version": "0.0.1",
-  "description": "Lightweight browser Linux shell with FKN WebVPN networking and a synced 9p file explorer.",
-  "private": true,
+  "name": "@banou/sh",
+  "version": "0.1.0",
+  "description": "In-browser Linux shell with FKN WebVPN networking, synced 9p storage, and local folder mounts.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://sh.fkn.app",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/banou26/sh.git"
+  },
+  "keywords": [
+    "fkn",
+    "fkn-type:app",
+    "linux",
+    "shell",
+    "terminal"
+  ],
+  "fkn": {
+    "app": "fkn:app:1ch3kkqo3mzjevkmrmvszflllyhmvgupsaezpyafnosvn5meprgba",
+    "signed": true,
+    "url": "https://sh.fkn.app/",
+    "network": [
+      "<all_urls>"
+    ],
+    "background": "store/background.webp",
+    "cover": "store/cover.webp",
+    "screenshots": [
+      "store/shell.webp",
+      "store/network.webp",
+      "store/files.webp",
+      "store/phone.webp"
+    ]
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist/index.js",
+    "fkn.json",
+    "public/sh.webmanifest",
+    "public/sh.svg",
+    "public/icons/sh-192.png",
+    "public/icons/sh-512.png",
+    "store"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "fetch-distro": "node scripts/fetch-distro.mjs",
     "dev": "vite --host 127.0.0.1 --port 4590",
     "build": "npm run fetch-distro && vite build",
+    "build:package": "vite build -c vite.package.config.ts",
+    "prepack": "npm run build:package && node scripts/check-package.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4590 --strictPort",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "store-art": "node scripts/store-art.mjs",
     "verify:spike": "node scripts/verify-spike.mjs",
     "verify:browsers": "node scripts/verify-browsers.mjs"
   },
-  "dependencies": {
-    "@fkn/lib": "^0.9.95",
-    "ghostty-web": "^0.4.0",
-    "unkernel": "0.2.0-261126-fd204d3"
-  },
   "devDependencies": {
+    "@fkn/lib": "^0.9.95",
     "@types/node": "^25.9.5",
+    "ghostty-web": "^0.4.0",
     "playwright": "^1.65.1",
     "typescript": "^7.0.2",
+    "unkernel": "0.2.0-261126-fd204d3",
     "vite": "^8.4.0",
     "vite-plugin-node-polyfills": "^0.28.0",
     "vitest": "^4.1.4"
