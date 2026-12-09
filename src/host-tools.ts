@@ -113,23 +113,23 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
-const HELP_OVERVIEW = `sh.fkn.app - in-browser Linux 7.x workspace
+const HELP_OVERVIEW = `sh.fkn.app - in-browser Linux terminal
 
-Built-in workspace tools:
-  help [topic]              Show this guide or a topic:
-                            download | fsaa | upload | files | net | builtins
-  download <path>...        Download VM files (or a folder as .tar.gz) to host
-  fsaa <path> [opts]        Mount a real host folder via File System Access API
-  fsaa status | unmount     Inspect or unmount active host folder mounts
+A real Alpine Linux (aarch64) shell running locally in your browser tab via
+WebAssembly (unkernel), with FKN WebVPN networking and persistent storage.
 
-Host drag and drop:
-  Drop files or folders anywhere onto the browser tab to upload them directly
-  into /home/user/files/ (persisted in browser OPFS + FKN sealed cloud sync).
+Tools:
+  help [topic]          Show this guide or a topic:
+                        download | fsaa | upload | files | net | builtins
+  download <path>...    Download VM files (or a folder as .tar.gz) to host
+  fsaa <path> [--ro]    Mount a real host folder live via Chrome FSAA
+  fsaa status|unmount   List or detach active host folder mounts
+  drag & drop           Drop files or folders on tab -> /home/user/files/
 
-Shell tips:
-  builtin help              List BusyBox ash shell built-in commands
-  exit                      End the session (press Enter afterwards to reboot)
-  sudo / apk add <pkg>      Install Alpine packages or run commands as root
+Storage & shell:
+  /home/user/files      Saved in browser OPFS + FKN cloud sync when signed in
+  apk add <pkg> / sudo  Install Alpine packages or run as root (builtin help
+                        lists ash built-ins; press Enter after exit to reboot)
 `
 
 const TOPIC_HELP: Record<HelpTopic, string> = {

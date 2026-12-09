@@ -16,6 +16,8 @@ describe('guest-init', () => {
     expect(script).toContain('/etc/profile.d/kw-sh-tools.sh')
     expect(script).toContain('help() { /run/kw/bin/help "$@"; }')
     expect(SH_TOOLS_PROFILE_SCRIPT).toContain('/run/kw/bin/help')
+    expect(SH_TOOLS_PROFILE_SCRIPT).toContain('_sh_help_shown')
+    expect(SH_TOOLS_PROFILE_SCRIPT).toContain('[ -t 1 ]')
     expect(script).toContain('net.ipv4.ping_group_range = 0 2147483647')
     expect(script).toContain('fs.inotify.max_user_watches = 524288')
     expect(script).toContain('fs.inotify.max_user_instances = 512')

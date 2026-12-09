@@ -256,6 +256,16 @@ async function testChromium(baseUrl) {
     const support = await page.evaluate(() => window.__shSpike.getSupport())
     assert(support?.ok === true, `Chromium support failed: ${JSON.stringify(support)}`)
 
+    const startupTranscript = await page.evaluate(() => window.__shSpike.getPtyTranscript())
+    assert(
+      startupTranscript.includes('sh.fkn.app - in-browser Linux terminal') &&
+        startupTranscript.includes('WebAssembly') &&
+        startupTranscript.includes('download <path>') &&
+        startupTranscript.includes('fsaa <path>') &&
+        startupTranscript.includes('Drop files or folders'),
+      `Chromium expected startup intro and help in console, got: ${JSON.stringify(startupTranscript)}`,
+    )
+
     const layout = await page.evaluate(() => {
       const chrome = document.querySelector('header, aside, #sidebar, .topbar')
       const rect = document.getElementById('terminal-wrap')?.getBoundingClientRect()

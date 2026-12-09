@@ -163,8 +163,11 @@ describe('host-tools helpers', () => {
 
   it('formats main and topic help text without em or en dashes', () => {
     const main = formatHelpText()
-    expect(main).toContain('download')
-    expect(main).toContain('fsaa')
+    expect(main).toContain('in-browser Linux terminal')
+    expect(main).toContain('WebAssembly')
+    expect(main).toContain('Tools:')
+    expect(main).toContain('download <path>')
+    expect(main).toContain('fsaa <path>')
     expect(main).toContain('Drop files or folders')
     expect(main).toContain('builtin help')
     expect(main).not.toMatch(/[\u2013\u2014]/)
@@ -221,7 +224,8 @@ describe('host-tools guest commands', () => {
       // Help command works (including explicit /run/kw/bin/help & unknown topic exit 1)
       const helpMain = await kernel.exec('/run/kw/bin/help', [])
       expect(helpMain.exitCode).toBe(0)
-      expect(helpMain.stdout).toContain('Built-in workspace tools')
+      expect(helpMain.stdout).toContain('in-browser Linux terminal')
+      expect(helpMain.stdout).toContain('Tools:')
       const helpBad = await kernel.exec('/run/kw/bin/help', ['nope'])
       expect(helpBad.exitCode).toBe(1)
       expect(helpBad.stderr).toContain('Unknown help topic')
@@ -296,9 +300,40 @@ describe('host-tools guest commands', () => {
 
       const helpLogin = await kernel.exec('sh', ['-lc', 'help'])
       expect(helpLogin.exitCode).toBe(0)
-      expect(helpLogin.stdout).toContain('Built-in workspace tools')
+      expect(helpLogin.stdout).toContain('in-browser Linux terminal')
       expect(helpLogin.stdout).toContain('download <path>')
       expect(helpLogin.stdout).toContain('fsaa <path>')
+
+      const nonInteractive = await kernel.exec('sh', ['-lc', 'echo silent-ok'])
+      expect(nonInteractive.exitCode).toBe(0)
+      expect(nonInteractive.stdout).toBe('silent-ok\n')
+
+      // Interactive login PTY prints concise intro and help automatically before prompt
+      const pty = await kernel.spawn(undefined, undefined, { cols: 100, rows: 30 })
+      const reader = pty.output.getReader()
+      const dec = new TextDecoder()
+      let rawPty = ''
+      const timer = setTimeout(() => {
+        void pty.close()
+      }, 5000)
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          rawPty += dec.decode(value, { stream: true })
+          const clean = rawPty.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trimEnd()
+          if (clean.endsWith('⇒')) break
+        }
+      } finally {
+        clearTimeout(timer)
+        reader.releaseLock()
+        await pty.close().catch(() => {})
+      }
+      expect(rawPty).toContain('sh.fkn.app - in-browser Linux terminal')
+      expect(rawPty).toContain('WebAssembly')
+      expect(rawPty).toContain('download <path>')
+      expect(rawPty).toContain('fsaa <path>')
+      expect(rawPty).toContain('Drop files or folders')
 
       await kernel.exec('sh', ['-c', 'printf "secret" > /tmp/root-only && chmod 600 /tmp/root-only'], {
         user: 'root',

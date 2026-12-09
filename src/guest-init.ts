@@ -13,8 +13,19 @@ export const DEFAULT_SYSCTL_CONF = [
   '',
 ].join('\n')
 
-/** Shell profile snippet so interactive shells route `help` to the sh CLI guide instead of ash's builtin. */
-export const SH_TOOLS_PROFILE_SCRIPT = 'help() { /run/kw/bin/help "$@"; }\n'
+/** Shell profile snippet so interactive shells route `help` to `/run/kw/bin/help` and print intro once at startup. */
+export const SH_TOOLS_PROFILE_SCRIPT = [
+  'help() { /run/kw/bin/help "$@"; }',
+  'case "$-" in',
+  '  *i*)',
+  '    if [ -t 1 ] && [ -z "${_sh_help_shown-}" ]; then',
+  '      export _sh_help_shown=1',
+  "      /run/kw/bin/help && printf '\\n'",
+  '    fi',
+  '    ;;',
+  'esac',
+  '',
+].join('\n')
 
 /** Host-fetched assets staged into the guest during boot initialization. */
 export interface GuestBootstrapAssets {
