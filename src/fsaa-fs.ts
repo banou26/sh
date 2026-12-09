@@ -397,12 +397,13 @@ export function createFsaaHandleFs(
       }
 
       if (flags.truncate) {
+        await writeWholeFile(child, new Uint8Array(0), normalized)
         return createWritableFsFile(
           child,
           normalized,
           fileMode,
           new Uint8Array(0),
-          true,
+          false,
           Date.now(),
           flags.append,
         )

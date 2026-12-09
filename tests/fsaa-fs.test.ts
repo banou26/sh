@@ -168,6 +168,7 @@ describe('fsaa-fs', () => {
       truncate: true,
       append: false,
     })
+    expect((await fs.getattr('/note.txt')).size).toBe(0)
     await truncFile.write!(0, new TextEncoder().encode('xy'))
     await truncFile.fsync?.()
     await truncFile.close?.()

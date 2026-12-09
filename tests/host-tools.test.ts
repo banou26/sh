@@ -316,4 +316,42 @@ describe('host-tools guest commands', () => {
       await kernel.stop().catch(() => {})
     }
   })
+
+  it('rejects concurrent fsaa mount requests on the same path while picker is pending', async () => {
+    let releasePick!: () => void
+    const pickGate = new Promise<void>((resolve) => {
+      releasePick = resolve
+    })
+    const { bridge: baseBridge } = makeFakeBridge()
+    let kernel: KernelInstance | null = null
+    let pickCalls = 0
+    const bridge: HostToolsBridge = {
+      ...baseBridge,
+      async pickFsaaDirectory(mountPath, readOnly, signal) {
+        pickCalls++
+        await pickGate
+        return baseBridge.pickFsaaDirectory(mountPath, readOnly, signal)
+      },
+    }
+
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const firstPromise = kernel.exec('fsaa', ['/mnt/concurrent'])
+      await vi.waitFor(() => expect(pickCalls).toBe(1))
+      const second = await kernel.exec('fsaa', ['/mnt/concurrent'])
+      expect(second.exitCode).toBe(1)
+      expect(second.stderr).toContain('is already being mounted')
+      expect(pickCalls).toBe(1)
+
+      releasePick()
+      const first = await firstPromise
+      expect(first.exitCode).toBe(0)
+      expect(first.stdout).toContain('mounted')
+    } finally {
+      releasePick?.()
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
 })

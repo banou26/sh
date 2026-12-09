@@ -242,6 +242,7 @@ export function createHostTools(opts: {
   log?: (msg: string) => void
 }): HostToolsHandle {
   const fsaaMounts = new Map<string, ActiveFsaaMount>()
+  const pendingMountPaths = new Set<string>()
   let cleaningUp = false
 
   const releaseEntry = async (mountPath: string, entry: ActiveFsaaMount): Promise<void> => {
@@ -542,6 +543,15 @@ export function createHostTools(opts: {
       return 1
     }
 
+    if (pendingMountPaths.has(resolvedPath)) {
+      await safeWrite(
+        ctx.stderr,
+        `fsaa: ${resolvedPath} is already being mounted\n`,
+        ctx.signal,
+      )
+      return 1
+    }
+
     if (fsaaMounts.has(resolvedPath) || kernel.mounts.get(resolvedPath)?.mounted) {
       if (resolvedPath === WORKSPACE_MOUNT_PATH) {
         await safeWrite(
@@ -555,95 +565,100 @@ export function createHostTools(opts: {
       return 1
     }
 
-    const inspect = await kernel.exec(
-      '/bin/sh',
-      [
-        '-c',
-        'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -d "$1" ]; then echo NOT_DIR; elif [ ! -r "$1" ] || [ ! -x "$1" ]; then echo NOPERM; elif [ -n "$(ls -A -- "$1" 2>/dev/null)" ]; then echo NONEMPTY_DIR; else echo EMPTY_DIR; fi',
-        '_',
-        resolvedPath,
-      ],
-      { user: ctx.uid, encoding: 'utf8', signal: ctx.signal },
-    )
-
-    const state = inspect.stdout.trim()
-    if (state === 'NOT_DIR') {
-      await safeWrite(ctx.stderr, `fsaa: ${resolvedPath}: Not a directory\n`, ctx.signal)
-      return 1
-    }
-    if (state === 'NOPERM') {
-      await safeWrite(ctx.stderr, `fsaa: ${resolvedPath}: Permission denied\n`, ctx.signal)
-      return 1
-    }
-    if (state === 'NONEMPTY_DIR' && !force) {
-      await safeWrite(
-        ctx.stderr,
-        `fsaa: ${resolvedPath} is not empty; pass --force to mount over it\n`,
-        ctx.signal,
-      )
-      return 1
-    }
-
-    let picked: { mountId: number; folderName: string }
+    pendingMountPaths.add(resolvedPath)
     try {
-      picked = await opts.bridge.pickFsaaDirectory(resolvedPath, readOnly, ctx.signal)
-    } catch (err) {
-      if (ctx.signal.aborted) {
-        await opts.bridge.cancelFsaaPick(resolvedPath).catch(() => {})
-      }
-      await safeWrite(ctx.stderr, `fsaa: ${errorMessage(err)}\n`, ctx.signal)
-      return 1
-    }
+      const inspect = await kernel.exec(
+        '/bin/sh',
+        [
+          '-c',
+          'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -d "$1" ]; then echo NOT_DIR; elif [ ! -r "$1" ] || [ ! -x "$1" ]; then echo NOPERM; elif [ -n "$(ls -A -- "$1" 2>/dev/null)" ]; then echo NONEMPTY_DIR; else echo EMPTY_DIR; fi',
+          '_',
+          resolvedPath,
+        ],
+        { user: ctx.uid, encoding: 'utf8', signal: ctx.signal },
+      )
 
-    let createdDir = false
-    if (state === 'MISSING') {
-      const mk = await kernel.exec('/bin/mkdir', ['-p', '--', resolvedPath], {
-        user: ctx.uid,
-        encoding: 'utf8',
-        signal: ctx.signal,
-      })
-      if (mk.exitCode !== 0) {
-        await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
+      const state = inspect.stdout.trim()
+      if (state === 'NOT_DIR') {
+        await safeWrite(ctx.stderr, `fsaa: ${resolvedPath}: Not a directory\n`, ctx.signal)
+        return 1
+      }
+      if (state === 'NOPERM') {
+        await safeWrite(ctx.stderr, `fsaa: ${resolvedPath}: Permission denied\n`, ctx.signal)
+        return 1
+      }
+      if (state === 'NONEMPTY_DIR' && !force) {
         await safeWrite(
           ctx.stderr,
-          `fsaa: failed to create ${resolvedPath}: ${mk.stderr.trim() || `exit ${String(mk.exitCode)}`}\n`,
+          `fsaa: ${resolvedPath} is not empty; pass --force to mount over it\n`,
           ctx.signal,
         )
         return 1
       }
-      createdDir = true
-    }
 
-    const remoteFs = createRemoteFsaaFs(
-      (op, transfer) => opts.bridge.fsaaRpc(picked.mountId, op, transfer),
-      { readOnly },
-    )
-
-    try {
-      const mount = await kernel.mount(resolvedPath, remoteFs, { readOnly })
-      fsaaMounts.set(resolvedPath, {
-        mountId: picked.mountId,
-        folderName: picked.folderName,
-        readOnly,
-        mount,
-      })
-      await safeWrite(
-        ctx.stdout,
-        `mounted "${picked.folderName}" at ${resolvedPath} (${readOnly ? 'ro' : 'rw'})\n`,
-        ctx.signal,
-      )
-      return 0
-    } catch (err) {
-      await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
-      if (createdDir) {
-        await kernel.exec('/bin/rmdir', ['--', resolvedPath], { user: ctx.uid }).catch(() => {})
+      let picked: { mountId: number; folderName: string }
+      try {
+        picked = await opts.bridge.pickFsaaDirectory(resolvedPath, readOnly, ctx.signal)
+      } catch (err) {
+        if (ctx.signal.aborted) {
+          await opts.bridge.cancelFsaaPick(resolvedPath).catch(() => {})
+        }
+        await safeWrite(ctx.stderr, `fsaa: ${errorMessage(err)}\n`, ctx.signal)
+        return 1
       }
-      await safeWrite(
-        ctx.stderr,
-        `fsaa: failed to mount ${resolvedPath}: ${errorMessage(err)}\n`,
-        ctx.signal,
+
+      let createdDir = false
+      if (state === 'MISSING') {
+        const mk = await kernel.exec('/bin/mkdir', ['-p', '--', resolvedPath], {
+          user: ctx.uid,
+          encoding: 'utf8',
+          signal: ctx.signal,
+        })
+        if (mk.exitCode !== 0) {
+          await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
+          await safeWrite(
+            ctx.stderr,
+            `fsaa: failed to create ${resolvedPath}: ${mk.stderr.trim() || `exit ${String(mk.exitCode)}`}\n`,
+            ctx.signal,
+          )
+          return 1
+        }
+        createdDir = true
+      }
+
+      const remoteFs = createRemoteFsaaFs(
+        (op, transfer) => opts.bridge.fsaaRpc(picked.mountId, op, transfer),
+        { readOnly },
       )
-      return 1
+
+      try {
+        const mount = await kernel.mount(resolvedPath, remoteFs, { readOnly })
+        fsaaMounts.set(resolvedPath, {
+          mountId: picked.mountId,
+          folderName: picked.folderName,
+          readOnly,
+          mount,
+        })
+        await safeWrite(
+          ctx.stdout,
+          `mounted "${picked.folderName}" at ${resolvedPath} (${readOnly ? 'ro' : 'rw'})\n`,
+          ctx.signal,
+        )
+        return 0
+      } catch (err) {
+        await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
+        if (createdDir) {
+          await kernel.exec('/bin/rmdir', ['--', resolvedPath], { user: ctx.uid }).catch(() => {})
+        }
+        await safeWrite(
+          ctx.stderr,
+          `fsaa: failed to mount ${resolvedPath}: ${errorMessage(err)}\n`,
+          ctx.signal,
+        )
+        return 1
+      }
+    } finally {
+      pendingMountPaths.delete(resolvedPath)
     }
   }
 
@@ -671,11 +686,16 @@ export function createHostTools(opts: {
     },
     async cleanup(): Promise<void> {
       cleaningUp = true
-      for (const [mountPath, entry] of [...fsaaMounts.entries()]) {
-        if (entry.mount.mounted) {
-          await entry.mount.unmount().catch(() => {})
+      pendingMountPaths.clear()
+      try {
+        for (const [mountPath, entry] of [...fsaaMounts.entries()]) {
+          if (entry.mount.mounted) {
+            await entry.mount.unmount().catch(() => {})
+          }
+          await releaseEntry(mountPath, entry)
         }
-        await releaseEntry(mountPath, entry)
+      } finally {
+        cleaningUp = false
       }
     },
   }
