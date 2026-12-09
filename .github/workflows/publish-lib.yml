@@ -1,0 +1,215 @@
+# Publishes @banou/sh to npm when its version changes, with no npm token stored anywhere.
+#
+# THE FILENAME IS PART OF THE TRUST RELATIONSHIP AND MUST NOT CHANGE. npm trusted publishing binds
+# the package to a repository PLUS a workflow filename, both case-sensitive (banou26/sh +
+# publish-lib.yml on npmjs.com). Renaming this file or the repository fails the OIDC token exchange.
+# The `name:` field below is display text only and is safe to edit.
+#
+# `check` installs dependencies and runs their scripts, so it gets no id-token. `publish` installs
+# nothing from the lockfile: it signs and publishes the artifact `check` built.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-lib-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.decide.outputs.changed }}
+      version: ${{ steps.decide.outputs.version }}
+      doc: ${{ steps.decide.outputs.doc }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Decide whether the version moved
+        id: decide
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          DOC=$(node -p "encodeURIComponent(require('./package.json').name)")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "doc=$DOC" >> "$GITHUB_OUTPUT"
+          if OUT=$(node scripts/npm-version-gate.mjs "$NAME" "$VERSION" 2> "$RUNNER_TEMP/gate.err"); then
+            echo "::notice::$(cat "$RUNNER_TEMP/gate.err")"
+            echo "$OUT" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::$(cat "$RUNNER_TEMP/gate.err")"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        if: steps.decide.outputs.changed == 'true'
+        run: npm ci
+
+      - name: Typecheck
+        if: steps.decide.outputs.changed == 'true'
+        run: npm run typecheck
+
+      - name: Tests
+        if: steps.decide.outputs.changed == 'true'
+        run: npm test
+
+      - name: Build and verify the package entry
+        if: steps.decide.outputs.changed == 'true'
+        run: npm run prepack
+
+      - name: Keep the package entry for the publish job
+        if: steps.decide.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-entry
+          path: dist/index.js
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      held: ${{ steps.publish.outputs.held }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # NO registry-url on purpose: that writes an .npmrc pinning auth to ${NODE_AUTH_TOKEN}, which is
+      # empty here and makes npm skip the OIDC exchange.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Use an npm that supports trusted publishing
+        run: |
+          npm install -g npm@12.2.2
+          echo "npm $(npm --version)"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-entry
+          path: dist
+
+      - name: Verify repository metadata matches GitHub repository
+        run: |
+          node -e '
+            const { strict: assert } = require("node:assert")
+            const pkg = require("./package.json")
+            const actual = (pkg.repository?.url ?? pkg.repository ?? "").replace(/^git\+/, "").replace(/\.git$/, "")
+            const expected = `https://github.com/${process.env.GITHUB_REPOSITORY}`
+            assert.equal(actual, expected)
+            console.log(`repository ok: ${actual}`)
+          '
+
+      - name: Fetch sh key list
+        run: set -o pipefail; curl -fsS https://api.fkn.app/v1/apps/fkn:app:1ch3kkqo3mzjevkmrmvszflllyhmvgupsaezpyafnosvn5meprgba/keys | jq .list > "$RUNNER_TEMP/fkn-keys.json"
+
+      - name: Sign the package in place
+        env:
+          FKN_RELEASE_KEY: ${{ secrets.FKN_RELEASE_KEY }}
+        run: npx --yes @fkn/sign@0.0.19 release . --npm --list "$RUNNER_TEMP/fkn-keys.json"
+
+      - name: Verify the artifact before it leaves the runner
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+          node scripts/check-package.mjs --signed
+
+      - name: Publish
+        id: publish
+        env:
+          NPM_CONFIG_LOGLEVEL: verbose
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set +e
+          npm publish --ignore-scripts --access public 2>&1 | tee "$RUNNER_TEMP/publish.log"
+          CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$CODE" != "0" ] && grep -qF "Cannot publish over previously staged version \"$VERSION\"" "$RUNNER_TEMP/publish.log"; then
+            echo "::notice::npm already holds @banou/sh $VERSION as staged from an earlier run; skipping confirm wait"
+            echo "held=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$CODE"
+
+      - name: Confirm the registry serves it
+        if: steps.publish.outputs.held != 'true'
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          DOC: ${{ needs.check.outputs.doc }}
+        run: |
+          for attempt in $(seq 1 120); do
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$DOC/$VERSION")
+            if [ "$CODE" = "200" ]; then
+              echo "::notice::the registry serves @banou/sh $VERSION"
+              exit 0
+            fi
+            echo "attempt $attempt: the registry answered $CODE"
+            sleep 15
+          done
+          echo "::error::the registry still does not serve @banou/sh $VERSION"
+          exit 1
+
+      - name: Confirm devices verify it
+        if: steps.publish.outputs.held != 'true'
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for attempt in $(seq 1 40); do
+            set +e
+            npx --yes @fkn/sign@0.0.19 verify "npm:@banou/sh@$VERSION" --list "$RUNNER_TEMP/fkn-keys.json"
+            CODE=$?
+            set -e
+            if [ "$CODE" = "0" ]; then exit 0; fi
+            if [ "$CODE" != "2" ]; then exit "$CODE"; fi
+            echo "attempt $attempt: unpkg does not serve every file yet"
+            sleep 15
+          done
+          echo "::error::unpkg still does not serve every file of @banou/sh $VERSION"
+          exit 1
+
+  tag:
+    needs: [check, publish]
+    if: needs.publish.outputs.held != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::notice::tag v$VERSION already exists; skipping"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
