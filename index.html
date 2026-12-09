@@ -9,6 +9,23 @@
   <body>
     <main id="terminal-wrap" class="terminal-wrap">
       <div id="terminal" class="terminal"></div>
+      <div id="drop-overlay" class="drop-overlay" hidden>
+        <div class="drop-card">
+          <div class="drop-title">Drop files or folders to upload</div>
+          <div class="drop-detail">Uploads into /home/user/files/</div>
+        </div>
+      </div>
+      <div id="action-prompt" class="action-prompt" role="dialog" aria-modal="true" hidden>
+        <div class="action-card">
+          <div id="action-prompt-title" class="action-title"></div>
+          <div id="action-prompt-detail" class="action-detail"></div>
+          <div class="action-actions">
+            <button id="action-prompt-confirm" class="action-btn action-btn-primary" type="button">Choose folder</button>
+            <button id="action-prompt-cancel" class="action-btn" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -8,6 +8,12 @@ import type { SupportReport } from 'unkernel/web'
 
 import { createFknCloudPort } from './cloud-fkn.ts'
 import { createCloudSyncController, type SyncState } from './cloud-sync.ts'
+import {
+  createFsaaHandleFs,
+  createFsaaRpcServer,
+  type FsaaDirectoryHandle,
+  type FsaaRpcServer,
+} from './fsaa-fs.ts'
 import type {
   BootTimings,
   ExecStringResult,
@@ -22,8 +28,30 @@ import type {
 
 const MOUNT_ROOT = '/home/user/files'
 
+export interface RecordedDownload {
+  filename: string
+  size: number
+  mimeType: string
+  data: Uint8Array
+}
+
+interface DroppedEntryItem {
+  kind: 'file' | 'dir'
+  relPath: string
+  file?: File
+}
+
+type DirectoryPickerFn = (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FsaaDirectoryHandle>
+
 const terminalWrapEl = document.getElementById('terminal-wrap') as HTMLElement
 const terminalEl = document.getElementById('terminal') as HTMLDivElement
+const dropOverlayEl = document.getElementById('drop-overlay') as HTMLDivElement
+const actionPromptEl = document.getElementById('action-prompt') as HTMLDivElement
+const actionTitleEl = document.getElementById('action-prompt-title') as HTMLDivElement
+const actionDetailEl = document.getElementById('action-prompt-detail') as HTMLDivElement
+const actionConfirmBtn = document.getElementById('action-prompt-confirm') as HTMLButtonElement
+const actionCancelBtn = document.getElementById('action-prompt-cancel') as HTMLButtonElement
+const toastEl = document.getElementById('toast') as HTMLDivElement
 
 let worker: Worker | null = null
 let workerAbort: AbortController | null = null
@@ -40,17 +68,39 @@ let lastTimings: BootTimings | null = null
 let lastSupport: SupportReport | null = null
 let ptyTranscript = ''
 let shellExited = false
-const decoder = new TextDecoder()
+let dragDepth = 0
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+let lastDownload: RecordedDownload | null = null
 
-const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
+let nextFsaaMountId = 1
+const fsaaServers = new Map<number, FsaaRpcServer>()
+let activePromptCancel: { mountPath: string; cancel: () => void } | null = null
+
+const decoder = new TextDecoder()
 
 const joinMemPath = (dir: string, name: string): string => {
   const cleanDir = dir === '/' ? '' : dir.replace(/\/+$/, '')
   return `${cleanDir}/${name}`
 }
 
-const toGuestPath = (memPath: string): string =>
-  memPath === '/' ? MOUNT_ROOT : `${MOUNT_ROOT}${memPath.startsWith('/') ? memPath : `/${memPath}`}`
+const isSafeSegment = (seg: string): boolean =>
+  seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('\0') && !seg.includes('/') && !seg.includes('\\')
+
+function showToast(message: string, opts: { error?: boolean; persistMs?: number } = {}): void {
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  toastEl.textContent = message
+  toastEl.classList.toggle('is-error', Boolean(opts.error))
+  toastEl.hidden = false
+  if (opts.persistMs === undefined || opts.persistMs > 0) {
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true
+      toastTimer = null
+    }, opts.persistMs ?? 3500)
+  }
+}
 
 function sendWorker(msg: MainToWorker, transfer: Transferable[] = []): void {
   if (!worker) throw new Error('Worker not started')
@@ -104,15 +154,103 @@ syncController.onStateChange((sync) => {
   }
 })
 
-async function uploadFiles(files: FileList | File[], targetDir = '/'): Promise<string[]> {
-  const uploaded: string[] = []
-  for (const file of Array.from(files)) {
-    const bytes = new Uint8Array(await file.arrayBuffer())
-    const dest = joinMemPath(targetDir, file.name)
-    await callRpc({ method: 'fs:write', path: dest, data: bytes }, [bytes.buffer])
-    uploaded.push(toGuestPath(dest))
+function readEntryFile(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => {
+    entry.file(resolve, reject)
+  })
+}
+
+function readAllDirEntries(dirEntry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const reader = dirEntry.createReader()
+    const out: FileSystemEntry[] = []
+    const step = (): void => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(out)
+            return
+          }
+          out.push(...batch)
+          step()
+        },
+        reject,
+      )
+    }
+    step()
+  })
+}
+
+async function walkFsEntry(entry: FileSystemEntry, prefix: string, out: DroppedEntryItem[]): Promise<void> {
+  if (!isSafeSegment(entry.name)) return
+  const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+  if (entry.isFile) {
+    const file = await readEntryFile(entry as FileSystemFileEntry)
+    out.push({ kind: 'file', relPath, file })
+    return
   }
-  return uploaded
+  if (entry.isDirectory) {
+    out.push({ kind: 'dir', relPath })
+    const children = await readAllDirEntries(entry as FileSystemDirectoryEntry)
+    for (const child of children) {
+      await walkFsEntry(child, relPath, out)
+    }
+  }
+}
+
+async function collectDroppedEntries(dt: DataTransfer): Promise<DroppedEntryItem[]> {
+  // Capture DataTransfer items/files synchronously before any async read clears them.
+  const entries = Array.from(dt.items ?? [])
+    .map((item) => item.webkitGetAsEntry?.() ?? null)
+    .filter((entry): entry is FileSystemEntry => entry !== null)
+  const fallbackFiles = Array.from(dt.files ?? [])
+
+  const out: DroppedEntryItem[] = []
+  if (entries.length > 0) {
+    for (const entry of entries) {
+      await walkFsEntry(entry, '', out)
+    }
+  }
+  if (out.length === 0 && fallbackFiles.length > 0) {
+    for (const file of fallbackFiles) {
+      if (!isSafeSegment(file.name)) continue
+      out.push({ kind: 'file', relPath: file.name, file })
+    }
+  }
+  return out
+}
+
+async function uploadDroppedItems(items: DroppedEntryItem[]): Promise<void> {
+  const fileCount = items.filter((item) => item.kind === 'file').length
+  const totalOps = items.length
+  if (totalOps === 0) return
+
+  showToast(`Uploading ${fileCount || totalOps} item(s) to ${MOUNT_ROOT}/...`, { persistMs: 0 })
+  try {
+    await readyPromise
+    let uploadedFiles = 0
+    for (const item of items) {
+      const target = joinMemPath('/', item.relPath)
+      if (item.kind === 'dir') {
+        await callRpc<boolean>({ method: 'fs:mkdir', path: target })
+        continue
+      }
+      if (!item.file) continue
+      const bytes = new Uint8Array(await item.file.arrayBuffer())
+      await callRpc<boolean>({ method: 'fs:write', path: target, data: bytes }, [bytes.buffer])
+      uploadedFiles++
+      if (fileCount > 1) {
+        showToast(`Uploading ${uploadedFiles}/${fileCount} to ${MOUNT_ROOT}/...`, { persistMs: 0 })
+      }
+    }
+    const label =
+      items.length === 1
+        ? `${MOUNT_ROOT}/${items[0]!.relPath}`
+        : `${uploadedFiles} file(s) to ${MOUNT_ROOT}/`
+    showToast(`Uploaded ${label}`)
+  } catch (err) {
+    showToast(`Upload failed: ${err instanceof Error ? err.message : String(err)}`, { error: true })
+  }
 }
 
 function showUnsupportedMessage(problems: string[]): void {
@@ -165,11 +303,143 @@ term.onResize(({ cols, rows }) => {
   }
 })
 
+function dismissActionPrompt(): void {
+  if (activePromptCancel) {
+    const cancel = activePromptCancel.cancel
+    activePromptCancel = null
+    cancel()
+  }
+  actionPromptEl.hidden = true
+}
+
+function closeAllFsaaMounts(): void {
+  const servers = [...fsaaServers.values()]
+  fsaaServers.clear()
+  for (const server of servers) {
+    void server.closeAll().catch(() => {})
+  }
+}
+
+function triggerBrowserDownload(filename: string, data: Uint8Array, mimeType: string): void {
+  const copy = new Uint8Array(data)
+  lastDownload = { filename, size: copy.byteLength, mimeType, data: copy }
+  const blob = new Blob([copy], { type: mimeType || 'application/octet-stream' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.hidden = true
+  document.body.append(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  showToast(`Downloaded ${filename} (${copy.byteLength} B)`)
+}
+
+function promptForDirectoryPicker(
+  picker: DirectoryPickerFn,
+  mountPath: string,
+  readOnly: boolean,
+): Promise<FsaaDirectoryHandle> {
+  dismissActionPrompt()
+  return new Promise<FsaaDirectoryHandle>((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => {
+      actionConfirmBtn.removeEventListener('click', onConfirm)
+      actionCancelBtn.removeEventListener('click', onCancel)
+      window.removeEventListener('keydown', onKeyDown, true)
+      if (activePromptCancel?.mountPath === mountPath) {
+        activePromptCancel = null
+      }
+      actionPromptEl.hidden = true
+      term.focus()
+    }
+    const finishError = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onConfirm = (): void => {
+      void picker({ mode: readOnly ? 'read' : 'readwrite' }).then(
+        (handle) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(handle)
+        },
+        (err: unknown) => {
+          if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
+            finishError(new Error('Folder selection cancelled'))
+          } else {
+            finishError(err instanceof Error ? err : new Error(String(err)))
+          }
+        },
+      )
+    }
+    const onCancel = (): void => {
+      finishError(new Error('Folder selection cancelled'))
+    }
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        onCancel()
+      }
+    }
+
+    activePromptCancel = {
+      mountPath,
+      cancel: () => finishError(new Error('Folder selection cancelled')),
+    }
+    actionTitleEl.textContent = `Mount host folder at ${mountPath}`
+    actionDetailEl.textContent = `Click "Choose folder" to grant ${readOnly ? 'read-only' : 'read-write'} File System Access to a real directory on your computer.`
+    actionPromptEl.hidden = false
+    actionConfirmBtn.addEventListener('click', onConfirm)
+    actionCancelBtn.addEventListener('click', onCancel)
+    window.addEventListener('keydown', onKeyDown, true)
+    actionConfirmBtn.focus()
+  })
+}
+
+async function handleFsaaPick(mountPath: string, readOnly: boolean): Promise<{ mountId: number; folderName: string }> {
+  const picker = (window as Window & { showDirectoryPicker?: DirectoryPickerFn }).showDirectoryPicker
+  if (typeof picker !== 'function') {
+    throw new Error('File System Access API (showDirectoryPicker) is unavailable in this browser')
+  }
+
+  let handle: FsaaDirectoryHandle
+  try {
+    handle = await picker({ mode: readOnly ? 'read' : 'readwrite' })
+  } catch (err: unknown) {
+    const errName = err && typeof err === 'object' && 'name' in err ? err.name : ''
+    if (errName === 'AbortError') {
+      throw new Error('Folder selection cancelled')
+    }
+    if (errName === 'SecurityError') {
+      handle = await promptForDirectoryPicker(picker, mountPath, readOnly)
+    } else {
+      throw err instanceof Error ? err : new Error(String(err))
+    }
+  }
+
+  const mountId = nextFsaaMountId++
+  const server = createFsaaRpcServer(createFsaaHandleFs(handle, { readOnly }))
+  fsaaServers.set(mountId, server)
+  term.focus()
+  return { mountId, folderName: handle.name }
+}
+
 let syncStarted = false
 let sessionGen = 0
 
 async function startSession(): Promise<void> {
   const myGen = ++sessionGen
+  dismissActionPrompt()
+  closeAllFsaaMounts()
+  dragDepth = 0
+  dropOverlayEl.hidden = true
+
   if (worker && lastTimings) {
     await callRpc({ method: 'fs:flush' }).catch(() => {})
     if (sessionGen !== myGen) return
@@ -268,6 +538,99 @@ async function startSession(): Promise<void> {
         else entry.reject(new Error(msg.error))
         break
       }
+      case 'host:download':
+        try {
+          triggerBrowserDownload(msg.filename, msg.data, msg.mimeType)
+          sendWorker({ type: 'host:response', reqId: msg.reqId, ok: true, result: null })
+        } catch (err) {
+          sendWorker({
+            type: 'host:response',
+            reqId: msg.reqId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+        break
+      case 'host:fsaa-pick':
+        void handleFsaaPick(msg.mountPath, msg.readOnly).then(
+          (result) => {
+            if (worker !== w || sessionGen !== myGen) {
+              const orphan = fsaaServers.get(result.mountId)
+              if (orphan) {
+                fsaaServers.delete(result.mountId)
+                void orphan.closeAll().catch(() => {})
+              }
+              return
+            }
+            sendWorker({ type: 'host:response', reqId: msg.reqId, ok: true, result })
+          },
+          (err: unknown) => {
+            if (worker !== w || sessionGen !== myGen) return
+            sendWorker({
+              type: 'host:response',
+              reqId: msg.reqId,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          },
+        )
+        break
+      case 'host:fsaa-cancel':
+        if (activePromptCancel?.mountPath === msg.mountPath) {
+          dismissActionPrompt()
+        }
+        break
+      case 'host:fsaa-release': {
+        const server = fsaaServers.get(msg.mountId)
+        if (server) {
+          fsaaServers.delete(msg.mountId)
+          void server.closeAll().catch(() => {})
+        }
+        break
+      }
+      case 'host:fsaa-rpc': {
+        const server = fsaaServers.get(msg.mountId)
+        if (!server) {
+          sendWorker({
+            type: 'host:response',
+            reqId: msg.reqId,
+            ok: false,
+            code: 'ENODEV',
+            error: 'Host folder mount is closed',
+          })
+          break
+        }
+        void server.handle(msg.op).then(
+          (res) => {
+            if (worker !== w || sessionGen !== myGen) return
+            if (res.ok) {
+              sendWorker(
+                { type: 'host:response', reqId: msg.reqId, ok: true, result: res.result },
+                res.transfer,
+              )
+            } else {
+              sendWorker({
+                type: 'host:response',
+                reqId: msg.reqId,
+                ok: false,
+                code: res.code,
+                error: res.error,
+              })
+            }
+          },
+          (err: unknown) => {
+            if (worker !== w || sessionGen !== myGen) return
+            sendWorker({
+              type: 'host:response',
+              reqId: msg.reqId,
+              ok: false,
+              code: 'EIO',
+              error: err instanceof Error ? err.message : String(err),
+            })
+          },
+        )
+        break
+      }
     }
   })
 
@@ -283,33 +646,59 @@ terminalWrapEl.addEventListener('pointerdown', (ev) => {
   }
 })
 
-terminalWrapEl.addEventListener('dragover', (ev) => {
+const hasFileTransfer = (ev: DragEvent): boolean =>
+  Array.from(ev.dataTransfer?.types ?? []).includes('Files')
+
+const hideDropOverlay = (): void => {
+  dragDepth = 0
+  dropOverlayEl.hidden = true
+}
+
+window.addEventListener('dragenter', (ev) => {
+  if (!hasFileTransfer(ev)) return
   ev.preventDefault()
-  terminalWrapEl.classList.add('drag-over')
+  dragDepth++
+  dropOverlayEl.hidden = false
 })
 
-terminalWrapEl.addEventListener('dragleave', (ev) => {
-  if (!ev.relatedTarget || !terminalWrapEl.contains(ev.relatedTarget as Node)) {
-    terminalWrapEl.classList.remove('drag-over')
+window.addEventListener('dragover', (ev) => {
+  if (hasFileTransfer(ev)) {
+    ev.preventDefault()
+    if (ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = 'copy'
+    }
+    dropOverlayEl.hidden = false
+  } else if (ev.target instanceof Node && terminalWrapEl.contains(ev.target)) {
+    ev.preventDefault()
   }
 })
 
-terminalWrapEl.addEventListener('drop', (ev) => {
-  ev.preventDefault()
-  terminalWrapEl.classList.remove('drag-over')
-  if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
-    void uploadFiles(ev.dataTransfer.files).then((paths) => {
-      if (paths.length > 0) {
-        sendWorker({ type: 'pty:input', data: `${paths.map(shellQuote).join(' ')} ` })
-        term.focus()
-      }
-    })
+window.addEventListener('dragleave', (ev) => {
+  if (dragDepth === 0) return
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0 || !ev.relatedTarget || (ev.clientX <= 0 && ev.clientY <= 0)) {
+    hideDropOverlay()
+  }
+})
+
+window.addEventListener('dragend', hideDropOverlay)
+window.addEventListener('blur', hideDropOverlay)
+
+window.addEventListener('drop', (ev) => {
+  hideDropOverlay()
+  if (!ev.dataTransfer) return
+  if (hasFileTransfer(ev)) {
+    ev.preventDefault()
+    void collectDroppedEntries(ev.dataTransfer).then((items) => uploadDroppedItems(items))
     return
   }
-  const text = ev.dataTransfer?.getData('text/plain')
-  if (text) {
-    sendWorker({ type: 'pty:input', data: text })
-    term.focus()
+  if (ev.target instanceof Node && terminalWrapEl.contains(ev.target)) {
+    ev.preventDefault()
+    const text = ev.dataTransfer.getData('text/plain')
+    if (text && worker) {
+      sendWorker({ type: 'pty:input', data: text })
+      term.focus()
+    }
   }
 })
 
@@ -354,6 +743,8 @@ declare global {
       readHostFile: (path: string) => Promise<Uint8Array>
       chmodHostFile: (path: string, mode: number) => Promise<boolean>
       flushFs: () => Promise<FlushResult>
+      getLastDownload: () => RecordedDownload | null
+      clearLastDownload: () => void
     }
   }
 }
@@ -388,6 +779,10 @@ window.__shSpike = {
   readHostFile: (path: string) => callRpc<Uint8Array>({ method: 'fs:read', path }),
   chmodHostFile: (path: string, mode: number) => callRpc<boolean>({ method: 'fs:chmod', path, mode }),
   flushFs: () => callRpc<FlushResult>({ method: 'fs:flush' }),
+  getLastDownload: () => lastDownload,
+  clearLastDownload: () => {
+    lastDownload = null
+  },
 }
 
 void startSession().then(() => {

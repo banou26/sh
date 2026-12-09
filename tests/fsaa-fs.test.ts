@@ -1,0 +1,280 @@
+import { describe, expect, it } from 'vitest'
+import { createKernel, FsError } from 'unkernel/node'
+
+import {
+  createFsaaHandleFs,
+  createFsaaRpcServer,
+  createRemoteFsaaFs,
+  type FsaaDirectoryHandle,
+  type FsaaFileHandle,
+  type FsaaWritable,
+} from '../src/fsaa-fs.ts'
+
+class MemoryFakeFile implements FsaaFileHandle {
+  readonly kind = 'file' as const
+  name: string
+  data: Uint8Array
+  lastModified: number
+  #parent: MemoryFakeDir
+  enableMove: boolean
+
+  constructor(
+    name: string,
+    parent: MemoryFakeDir,
+    initial: Uint8Array | string = new Uint8Array(0),
+    enableMove = false,
+  ) {
+    this.name = name
+    this.#parent = parent
+    this.data = typeof initial === 'string' ? new TextEncoder().encode(initial) : new Uint8Array(initial)
+    this.lastModified = Date.now()
+    this.enableMove = enableMove
+  }
+
+  async getFile(): Promise<File> {
+    const bytes = this.data.slice()
+    return new File([bytes], this.name, { lastModified: this.lastModified })
+  }
+
+  async createWritable(): Promise<FsaaWritable> {
+    const chunks: Uint8Array[] = []
+    return {
+      write: async (chunk: Uint8Array<ArrayBuffer> | string) => {
+        const bytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk)
+        chunks.push(bytes)
+      },
+      close: async () => {
+        const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+        const next = new Uint8Array(total)
+        let off = 0
+        for (const c of chunks) {
+          next.set(c, off)
+          off += c.byteLength
+        }
+        this.data = next
+        this.lastModified = Date.now()
+      },
+      abort: async () => {
+        chunks.length = 0
+      },
+    }
+  }
+
+  async move(dest: FsaaDirectoryHandle, newName?: string): Promise<void> {
+    if (!this.enableMove) throw new Error('move disabled')
+    const targetName = newName ?? this.name
+    const targetDir = dest as MemoryFakeDir
+    this.#parent.children.delete(this.name)
+    this.name = targetName
+    this.#parent = targetDir
+    targetDir.children.set(targetName, this)
+  }
+}
+
+class MemoryFakeDir implements FsaaDirectoryHandle {
+  readonly kind = 'directory' as const
+  name: string
+  children = new Map<string, MemoryFakeFile | MemoryFakeDir>()
+
+  constructor(name: string) {
+    this.name = name
+  }
+
+  async getFileHandle(name: string, opts?: { create?: boolean }): Promise<FsaaFileHandle> {
+    const existing = this.children.get(name)
+    if (existing) {
+      if (existing.kind !== 'file') {
+        throw new DOMException(`${name} is a directory`, 'TypeMismatchError')
+      }
+      return existing
+    }
+    if (!opts?.create) {
+      throw new DOMException(`${name} not found`, 'NotFoundError')
+    }
+    const created = new MemoryFakeFile(name, this)
+    this.children.set(name, created)
+    return created
+  }
+
+  async getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<FsaaDirectoryHandle> {
+    const existing = this.children.get(name)
+    if (existing) {
+      if (existing.kind !== 'directory') {
+        throw new DOMException(`${name} is a file`, 'TypeMismatchError')
+      }
+      return existing
+    }
+    if (!opts?.create) {
+      throw new DOMException(`${name} not found`, 'NotFoundError')
+    }
+    const created = new MemoryFakeDir(name)
+    this.children.set(name, created)
+    return created
+  }
+
+  async removeEntry(name: string, opts?: { recursive?: boolean }): Promise<void> {
+    const existing = this.children.get(name)
+    if (!existing) {
+      throw new DOMException(`${name} not found`, 'NotFoundError')
+    }
+    if (existing.kind === 'directory' && existing.children.size > 0 && !opts?.recursive) {
+      throw new DOMException(`${name} is not empty`, 'InvalidModificationError')
+    }
+    this.children.delete(name)
+  }
+
+  async *entries(): AsyncIterable<[string, FsaaFileHandle | FsaaDirectoryHandle]> {
+    for (const pair of this.children.entries()) {
+      yield pair
+    }
+  }
+}
+
+describe('fsaa-fs', () => {
+  it('supports getattr, readdir, create, write, append, truncate, mkdir, remove, and rename', async () => {
+    const root = new MemoryFakeDir('project')
+    const docsDir = (await root.getDirectoryHandle('docs', { create: true })) as MemoryFakeDir
+    docsDir.children.set('readme.txt', new MemoryFakeFile('readme.txt', docsDir, 'hello world'))
+
+    const fs = createFsaaHandleFs(root)
+    expect(await fs.readdir('/')).toEqual([{ name: 'docs', type: 'dir' }])
+    expect((await fs.getattr('/docs/readme.txt')).size).toBe(11)
+
+    const roFile = await fs.open('/docs/readme.txt', {
+      read: true,
+      write: false,
+      truncate: false,
+      append: false,
+    })
+    expect(new TextDecoder().decode(await roFile.read(6, 5))).toBe('world')
+    await roFile.close?.()
+
+    const created = await fs.create!('/note.txt', 0o644)
+    await created.write!(0, new TextEncoder().encode('abc'))
+    await created.close?.()
+
+    const appFile = await fs.open('/note.txt', {
+      read: true,
+      write: true,
+      truncate: false,
+      append: true,
+    })
+    await appFile.write!(0, new TextEncoder().encode('def'))
+    await appFile.close?.()
+
+    const truncFile = await fs.open('/note.txt', {
+      read: true,
+      write: true,
+      truncate: true,
+      append: false,
+    })
+    await truncFile.write!(0, new TextEncoder().encode('xy'))
+    await truncFile.fsync?.()
+    await truncFile.close?.()
+
+    const updated = new TextDecoder().decode((root.children.get('note.txt') as MemoryFakeFile).data)
+    expect(updated).toBe('xy')
+
+    await fs.setattr!('/note.txt', { mode: 0o755, mtimeMs: 12345 })
+    await fs.setattr!('/note.txt', { size: 4 })
+    expect((root.children.get('note.txt') as MemoryFakeFile).data).toEqual(new Uint8Array([120, 121, 0, 0]))
+
+    await fs.mkdir!('/sub', 0o755)
+    await fs.rename!('/note.txt', '/sub/renamed.txt')
+    expect(root.children.has('note.txt')).toBe(false)
+    const renamedHandle = await fs.open('/sub/renamed.txt', {
+      read: true,
+      write: false,
+      truncate: false,
+      append: false,
+    })
+    expect(new TextDecoder().decode(await renamedHandle.read(0, 2))).toBe('xy')
+    await renamedHandle.close?.()
+
+    await expect(fs.remove!('/sub', true)).rejects.toMatchObject({ code: 'ENOTEMPTY' })
+    await fs.remove!('/sub/renamed.txt', false)
+    await fs.remove!('/sub', true)
+    expect(root.children.has('sub')).toBe(false)
+  })
+
+  it('uses native handle.move when available and rejects self-moves or invalid paths', async () => {
+    const root = new MemoryFakeDir('project')
+    const moveable = new MemoryFakeFile('fast.txt', root, 'fast', true)
+    root.children.set('fast.txt', moveable)
+
+    const fs = createFsaaHandleFs(root)
+    await fs.mkdir!('/dst', 0o755)
+    await fs.rename!('/fast.txt', '/dst/moved.txt')
+    expect(root.children.has('fast.txt')).toBe(false)
+    expect((root.children.get('dst') as MemoryFakeDir).children.get('moved.txt')).toBe(moveable)
+
+    await expect(fs.rename!('/dst', '/dst/inside')).rejects.toMatchObject({ code: 'EINVAL' })
+    await expect(fs.getattr('/../escape')).rejects.toMatchObject({ code: 'EINVAL' })
+    await expect(fs.create!('/dst', 0o644)).rejects.toMatchObject({ code: 'EEXIST' })
+  })
+
+  it('enforces EROFS across all mutations when readOnly is true', async () => {
+    const root = new MemoryFakeDir('ro')
+    root.children.set('a.txt', new MemoryFakeFile('a.txt', root, 'read-only'))
+    const fs = createFsaaHandleFs(root, { readOnly: true })
+
+    expect((await fs.getattr('/a.txt')).mode).toBe(0o444)
+    await expect(
+      fs.open('/a.txt', { read: true, write: true, truncate: false, append: false }),
+    ).rejects.toMatchObject({ code: 'EROFS' })
+    await expect(fs.create!('/b.txt', 0o644)).rejects.toMatchObject({ code: 'EROFS' })
+    await expect(fs.mkdir!('/dir', 0o755)).rejects.toMatchObject({ code: 'EROFS' })
+    await expect(fs.remove!('/a.txt', false)).rejects.toMatchObject({ code: 'EROFS' })
+    await expect(fs.rename!('/a.txt', '/b.txt')).rejects.toMatchObject({ code: 'EROFS' })
+    await expect(fs.setattr!('/a.txt', { size: 1 })).rejects.toMatchObject({ code: 'EROFS' })
+  })
+
+  it('bridges worker <-> main RPC cleanly and mounts live onto unkernel', async () => {
+    const root = new MemoryFakeDir('workspace')
+    const hostFile = new MemoryFakeFile('from-host.txt', root, 'host-v1\n')
+    root.children.set('from-host.txt', hostFile)
+
+    const server = createFsaaRpcServer(createFsaaHandleFs(root))
+    const remoteFs = createRemoteFsaaFs(async (op) => {
+      const res = await server.handle(op)
+      if (!res.ok) {
+        throw new FsError(res.code, res.error)
+      }
+      return res.result
+    })
+
+    const vm = await createKernel()
+    try {
+      await vm.exec('mkdir', ['-p', '/mnt/host'])
+      const mount = await vm.mount('/mnt/host', remoteFs)
+
+      const r1 = await vm.exec('cat', ['/mnt/host/from-host.txt'])
+      expect(r1.exitCode).toBe(0)
+      expect(r1.stdout).toBe('host-v1\n')
+
+      // Host mutation must be immediately visible because version: 0 disables stale guest caching.
+      hostFile.data = new TextEncoder().encode('host-v2\n')
+      hostFile.lastModified += 1000
+      const r2 = await vm.exec('cat', ['/mnt/host/from-host.txt'])
+      expect(r2.exitCode).toBe(0)
+      expect(r2.stdout).toBe('host-v2\n')
+
+      const w = await vm.exec('sh', [
+        '-c',
+        'mkdir -p /mnt/host/sub && printf "from-guest\\n" > /mnt/host/sub/out.txt && mv /mnt/host/sub/out.txt /mnt/host/out.txt',
+      ])
+      expect(w.exitCode).toBe(0)
+      const created = root.children.get('out.txt') as MemoryFakeFile
+      expect(new TextDecoder().decode(created.data)).toBe('from-guest\n')
+
+      const missing = await vm.exec('cat', ['/mnt/host/nope.txt'])
+      expect(missing.exitCode).not.toBe(0)
+
+      await mount.unmount()
+      await server.closeAll()
+      expect(mount.mounted).toBe(false)
+    } finally {
+      await vm.stop().catch(() => {})
+    }
+  })
+})

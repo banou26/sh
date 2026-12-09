@@ -1,0 +1,319 @@
+import { existsSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+import { createKernel, type Fs, type KernelInstance } from 'unkernel/node'
+
+import { createFsaaHandleFs, createFsaaRpcServer, type FsaaDirectoryHandle, type FsaaFileHandle, type FsaaWritable } from '../src/fsaa-fs.ts'
+import { buildGuestInitScript } from '../src/guest-init.ts'
+import {
+  createHostTools,
+  formatBytes,
+  formatHelpText,
+  HELP_TOPICS,
+  isBlockedDownloadDir,
+  isBlockedFsaaMountPath,
+  resolveGuestPath,
+  type HostToolsBridge,
+} from '../src/host-tools.ts'
+
+class SimpleFile implements FsaaFileHandle {
+  readonly kind = 'file' as const
+  name: string
+  data: Uint8Array
+  lastModified = Date.now()
+
+  constructor(name: string, content = '') {
+    this.name = name
+    this.data = new TextEncoder().encode(content)
+  }
+
+  async getFile(): Promise<File> {
+    return new File([this.data.slice()], this.name, { lastModified: this.lastModified })
+  }
+
+  async createWritable(): Promise<FsaaWritable> {
+    const chunks: Uint8Array[] = []
+    return {
+      write: async (chunk: Uint8Array<ArrayBuffer> | string) => {
+        chunks.push(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk))
+      },
+      close: async () => {
+        const len = chunks.reduce((s, c) => s + c.byteLength, 0)
+        const out = new Uint8Array(len)
+        let off = 0
+        for (const c of chunks) {
+          out.set(c, off)
+          off += c.byteLength
+        }
+        this.data = out
+        this.lastModified = Date.now()
+      },
+    }
+  }
+}
+
+class SimpleDir implements FsaaDirectoryHandle {
+  readonly kind = 'directory' as const
+  name: string
+  children = new Map<string, SimpleFile | SimpleDir>()
+
+  constructor(name: string) {
+    this.name = name
+  }
+
+  async getFileHandle(name: string, opts?: { create?: boolean }): Promise<FsaaFileHandle> {
+    const cur = this.children.get(name)
+    if (cur) {
+      if (cur.kind !== 'file') throw new DOMException('dir', 'TypeMismatchError')
+      return cur
+    }
+    if (!opts?.create) throw new DOMException('missing', 'NotFoundError')
+    const f = new SimpleFile(name)
+    this.children.set(name, f)
+    return f
+  }
+
+  async getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<FsaaDirectoryHandle> {
+    const cur = this.children.get(name)
+    if (cur) {
+      if (cur.kind !== 'directory') throw new DOMException('file', 'TypeMismatchError')
+      return cur
+    }
+    if (!opts?.create) throw new DOMException('missing', 'NotFoundError')
+    const d = new SimpleDir(name)
+    this.children.set(name, d)
+    return d
+  }
+
+  async removeEntry(name: string): Promise<void> {
+    if (!this.children.delete(name)) throw new DOMException('missing', 'NotFoundError')
+  }
+
+  async *entries(): AsyncIterable<[string, FsaaFileHandle | FsaaDirectoryHandle]> {
+    for (const pair of this.children.entries()) yield pair
+  }
+}
+
+function makeFakeBridge(opts: {
+  dir?: SimpleDir
+  pickError?: Error
+} = {}): {
+  bridge: HostToolsBridge
+  downloads: Array<{ filename: string; data: Uint8Array; mimeType: string }>
+  releasedIds: number[]
+} {
+  const downloads: Array<{ filename: string; data: Uint8Array; mimeType: string }> = []
+  const releasedIds: number[] = []
+  const servers = new Map<number, ReturnType<typeof createFsaaRpcServer>>()
+  let nextId = 1
+
+  const bridge: HostToolsBridge = {
+    async downloadFile(filename, data, mimeType) {
+      downloads.push({ filename, data: new Uint8Array(data), mimeType })
+    },
+    async pickFsaaDirectory(_mountPath, readOnly) {
+      if (opts.pickError) throw opts.pickError
+      const dir = opts.dir ?? new SimpleDir('host-folder')
+      const mountId = nextId++
+      const fs: Fs = createFsaaHandleFs(dir, { readOnly })
+      servers.set(mountId, createFsaaRpcServer(fs))
+      return { mountId, folderName: dir.name }
+    },
+    async cancelFsaaPick() {},
+    async releaseFsaaMount(mountId) {
+      releasedIds.push(mountId)
+      const s = servers.get(mountId)
+      if (s) {
+        servers.delete(mountId)
+        await s.closeAll()
+      }
+    },
+    async fsaaRpc(mountId, op) {
+      const s = servers.get(mountId)
+      if (!s) throw Object.assign(new Error('closed'), { code: 'ENODEV' })
+      const res = await s.handle(op)
+      if (!res.ok) throw Object.assign(new Error(res.error), { code: res.code })
+      return res.result
+    },
+  }
+  return { bridge, downloads, releasedIds }
+}
+
+describe('host-tools helpers', () => {
+  it('resolves guest paths with tilde, relative paths, and dot segments', () => {
+    expect(resolveGuestPath('~/docs/a.txt', '/tmp', '/home/user')).toBe('/home/user/docs/a.txt')
+    expect(resolveGuestPath('~', '/tmp', '/home/user')).toBe('/home/user')
+    expect(resolveGuestPath('../foo/./bar.bin', '/home/user/work', '/home/user')).toBe('/home/user/foo/bar.bin')
+    expect(resolveGuestPath('/etc/hosts', '/tmp')).toBe('/etc/hosts')
+    expect(() => resolveGuestPath('', '/home/user')).toThrow()
+    expect(() => resolveGuestPath('a\0b', '/home/user')).toThrow()
+  })
+
+  it('guards critical guest paths against fsaa mounts and system archive downloads', () => {
+    expect(isBlockedFsaaMountPath('/')).toBe(true)
+    expect(isBlockedFsaaMountPath('/etc')).toBe(true)
+    expect(isBlockedFsaaMountPath('/proc/1')).toBe(true)
+    expect(isBlockedFsaaMountPath('/home/user/host')).toBe(false)
+
+    expect(isBlockedDownloadDir('/')).toBe(true)
+    expect(isBlockedDownloadDir('/dev/shm')).toBe(true)
+    expect(isBlockedDownloadDir('/tmp/export')).toBe(false)
+    expect(formatBytes(512)).toBe('512 B')
+    expect(formatBytes(2048)).toBe('2.0 KiB')
+  })
+
+  it('formats main and topic help text without em or en dashes', () => {
+    const main = formatHelpText()
+    expect(main).toContain('download')
+    expect(main).toContain('fsaa')
+    expect(main).toContain('Drop files or folders')
+    expect(main).toContain('builtin help')
+    expect(main).not.toMatch(/[\u2013\u2014]/)
+
+    for (const topic of HELP_TOPICS) {
+      const text = formatHelpText(topic)
+      expect(text.length).toBeGreaterThan(30)
+      expect(text).not.toMatch(/[\u2013\u2014]/)
+    }
+    expect(() => formatHelpText('nonexistent')).toThrow(/Available topics/)
+  })
+})
+
+describe('host-tools guest commands', () => {
+  it('runs download, fsaa lifecycle, and help inside real unkernel', async () => {
+    const dir = new SimpleDir('host-project')
+    dir.children.set('hello.txt', new SimpleFile('hello.txt', 'from-host\n'))
+    const { bridge, downloads, releasedIds } = makeFakeBridge({ dir })
+
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({
+      getKernel: () => kernel,
+      bridge,
+    })
+
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      // Single file download with spaces and relative path
+      const dlFile = await kernel.exec('sh', [
+        '-c',
+        'mkdir -p "/tmp/work dir" && cd "/tmp/work dir" && printf "hello world\\n" > "my file.txt" && download "my file.txt"',
+      ])
+      expect(dlFile.exitCode).toBe(0)
+      expect(dlFile.stdout).toContain('downloaded my file.txt')
+      expect(downloads[0]?.filename).toBe('my file.txt')
+      expect(new TextDecoder().decode(downloads[0]?.data)).toBe('hello world\n')
+
+      // Directory download produces valid gzip tar archive
+      const dlDir = await kernel.exec('download', ['/tmp/work dir'])
+      expect(dlDir.exitCode).toBe(0)
+      expect(dlDir.stdout).toContain('downloaded work dir.tar.gz')
+      expect(downloads[1]?.filename).toBe('work dir.tar.gz')
+      expect(downloads[1]?.mimeType).toBe('application/gzip')
+      expect(downloads[1]?.data[0]).toBe(0x1f)
+      expect(downloads[1]?.data[1]).toBe(0x8b)
+
+      // Blocked dir and missing path fail cleanly
+      const dlSys = await kernel.exec('download', ['/proc'])
+      expect(dlSys.exitCode).toBe(1)
+      expect(dlSys.stderr).toContain('refusing to archive')
+      const dlMiss = await kernel.exec('download', ['/tmp/does-not-exist'])
+      expect(dlMiss.exitCode).toBe(1)
+
+      // Help command works (including explicit /run/kw/bin/help & unknown topic exit 1)
+      const helpMain = await kernel.exec('/run/kw/bin/help', [])
+      expect(helpMain.exitCode).toBe(0)
+      expect(helpMain.stdout).toContain('Built-in workspace tools')
+      const helpBad = await kernel.exec('/run/kw/bin/help', ['nope'])
+      expect(helpBad.exitCode).toBe(1)
+      expect(helpBad.stderr).toContain('Unknown help topic')
+
+      // Mount host folder via fsaa, read & write live, inspect status, and unmount
+      const m1 = await kernel.exec('fsaa', ['/mnt/host'])
+      expect(m1.exitCode).toBe(0)
+      expect(m1.stdout).toContain('mounted "host-project" at /mnt/host (rw)')
+
+      const guestRead = await kernel.exec('cat', ['/mnt/host/hello.txt'])
+      expect(guestRead.stdout).toBe('from-host\n')
+      const guestWrite = await kernel.exec('sh', [
+        '-c',
+        'printf "from-vm\\n" > /mnt/host/guest.txt',
+      ])
+      expect(guestWrite.exitCode).toBe(0)
+      expect(new TextDecoder().decode((dir.children.get('guest.txt') as SimpleFile).data)).toBe('from-vm\n')
+
+      const st1 = await kernel.exec('fsaa', ['status'])
+      expect(st1.stdout).toContain('/mnt/host <-> host-project (rw)')
+
+      // Non-empty directory guard + --force override
+      await kernel.exec('sh', ['-c', 'mkdir -p /mnt/nonempty && touch /mnt/nonempty/keep.txt'])
+      const blockedNonEmpty = await kernel.exec('fsaa', ['/mnt/nonempty'])
+      expect(blockedNonEmpty.exitCode).toBe(1)
+      expect(blockedNonEmpty.stderr).toContain('--force')
+      const forced = await kernel.exec('fsaa', ['/mnt/nonempty', '--ro', '--force'])
+      expect(forced.exitCode).toBe(0)
+      expect(forced.stdout).toContain('(ro)')
+
+      const unmount1 = await kernel.exec('fsaa', ['unmount', '/mnt/host'])
+      expect(unmount1.exitCode).toBe(0)
+      expect(unmount1.stdout).toContain('unmounted /mnt/host')
+      expect(releasedIds).toContain(1)
+
+      await tools.cleanup()
+      expect(releasedIds).toContain(2)
+    } finally {
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('cancels fsaa picker without leaving created empty directories behind', async () => {
+    const { bridge } = makeFakeBridge({ pickError: new Error('Folder selection cancelled') })
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const res = await kernel.exec('fsaa', ['/tmp/new-mount-point'])
+      expect(res.exitCode).toBe(1)
+      expect(res.stderr).toContain('Folder selection cancelled')
+      const checkDir = await kernel.exec('test', ['-e', '/tmp/new-mount-point'])
+      expect(checkDir.exitCode).not.toBe(0)
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('respects uid 1000 permissions on download and overrides ash help builtin via kw-sh-tools.sh when Alpine image is present', async () => {
+    const alpinePath = 'public/distros/alpine.erofs'
+    if (!existsSync(alpinePath)) return
+
+    const { bridge, downloads } = makeFakeBridge()
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+
+    kernel = await createKernel({ distro: alpinePath, commands: tools.commands })
+    try {
+      await kernel.exec('/bin/sh', ['-c', buildGuestInitScript(false)], { user: 'root' })
+
+      const helpLogin = await kernel.exec('sh', ['-lc', 'help'])
+      expect(helpLogin.exitCode).toBe(0)
+      expect(helpLogin.stdout).toContain('Built-in workspace tools')
+      expect(helpLogin.stdout).toContain('download <path>')
+      expect(helpLogin.stdout).toContain('fsaa <path>')
+
+      await kernel.exec('sh', ['-c', 'printf "secret" > /tmp/root-only && chmod 600 /tmp/root-only'], {
+        user: 'root',
+      })
+      const unpriv = await kernel.exec('download', ['/tmp/root-only'], { user: 'user' })
+      expect(unpriv.exitCode).toBe(1)
+      expect(unpriv.stderr).toContain('Permission denied')
+      expect(downloads).toHaveLength(0)
+
+      const priv = await kernel.exec('download', ['/tmp/root-only'], { user: 'root' })
+      expect(priv.exitCode).toBe(0)
+      expect(downloads).toHaveLength(1)
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
+})

@@ -1,8 +1,9 @@
 import type { ExecOptions, ExecResult, MemoryFsChange, SupportReport } from 'unkernel/web'
+import type { FsaaRpcOp } from './fsaa-fs.ts'
 import type { PersistedManifest } from './manifest.ts'
 import type { IpTunnelStatus } from './net-stack.ts'
 
-export type { IpTunnelStatus }
+export type { IpTunnelStatus, FsaaRpcOp }
 
 export interface FsEntryInfo {
   name: string
@@ -47,6 +48,11 @@ export type WorkerToMain =
   | { type: 'log'; message: string }
   | { type: 'rpc:result'; id: number; ok: true; result: unknown }
   | { type: 'rpc:result'; id: number; ok: false; error: string }
+  | { type: 'host:download'; reqId: number; filename: string; data: Uint8Array; mimeType: string }
+  | { type: 'host:fsaa-pick'; reqId: number; mountPath: string; readOnly: boolean }
+  | { type: 'host:fsaa-cancel'; mountPath: string }
+  | { type: 'host:fsaa-release'; mountId: number }
+  | { type: 'host:fsaa-rpc'; reqId: number; mountId: number; op: FsaaRpcOp }
 
 export type StringExecOptions = ExecOptions & { encoding?: 'utf8' }
 
@@ -77,6 +83,8 @@ export type MainToWorker =
   | { type: 'pty:input'; data: string | Uint8Array }
   | { type: 'pty:resize'; cols: number; rows: number }
   | { type: 'net:account-changed'; signedIn: boolean }
+  | { type: 'host:response'; reqId: number; ok: true; result: unknown }
+  | { type: 'host:response'; reqId: number; ok: false; error: string; code?: string }
   | RpcRequest
 
 export type ExecStringResult = ExecResult<string>

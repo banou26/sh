@@ -2,6 +2,7 @@ import './node-shims.ts'
 import { checkSupport, createKernel, MemoryFs, type KernelInstance, type Pty } from 'unkernel/web'
 
 import { fetchGuestBootstrapAssets, initGuestEnvironment } from './guest-init.ts'
+import { createHostTools, WORKSPACE_MOUNT_PATH, type HostToolsBridge } from './host-tools.ts'
 import { normalizePath } from './manifest.ts'
 import { createFknNetStack, warmFknDataPlane } from './net-fkn.ts'
 import type { FknNetStack } from './net-stack.ts'
@@ -30,6 +31,75 @@ let vm: KernelInstance | null = null
 let netStack: FknNetStack | null = null
 let pty: Pty | null = null
 let ptyWriteChain: Promise<void> = Promise.resolve()
+let nextHostReqId = 1
+
+interface PendingHostReq {
+  resolve: (value: unknown) => void
+  reject: (err: Error) => void
+}
+
+const pendingHostReqs = new Map<number, PendingHostReq>()
+
+const callHost = <T>(
+  build: (reqId: number) => WorkerToMain,
+  transfer: Transferable[] = [],
+  signal?: AbortSignal,
+): Promise<T> => {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Aborted'))
+  }
+  const reqId = nextHostReqId++
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      pendingHostReqs.delete(reqId)
+      reject(new Error('Aborted'))
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    pendingHostReqs.set(reqId, {
+      resolve: (val) => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve(val as T)
+      },
+      reject: (err) => {
+        signal?.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    })
+    post(build(reqId), transfer)
+  })
+}
+
+const hostBridge: HostToolsBridge = {
+  downloadFile: (filename, data, mimeType) => {
+    const copy = new Uint8Array(data)
+    return callHost<void>(
+      (reqId) => ({ type: 'host:download', reqId, filename, data: copy, mimeType }),
+      [copy.buffer],
+    )
+  },
+  pickFsaaDirectory: (mountPath, readOnly, signal) =>
+    callHost<{ mountId: number; folderName: string }>(
+      (reqId) => ({ type: 'host:fsaa-pick', reqId, mountPath, readOnly }),
+      [],
+      signal,
+    ),
+  cancelFsaaPick: async (mountPath) => {
+    post({ type: 'host:fsaa-cancel', mountPath })
+  },
+  releaseFsaaMount: async (mountId) => {
+    post({ type: 'host:fsaa-release', mountId })
+  },
+  fsaaRpc: (mountId, op, transfer = []) =>
+    callHost<unknown>((reqId) => ({ type: 'host:fsaa-rpc', reqId, mountId, op }), transfer),
+}
+
+const hostTools = createHostTools({
+  getKernel: () => vm,
+  bridge: hostBridge,
+  log: (message) => post({ type: 'log', message }),
+})
 
 const listDir = (dirPath: string): FsEntryInfo[] => {
   const base = normalizePath(dirPath)
@@ -72,6 +142,7 @@ async function bootVm(cols: number, rows: number): Promise<void> {
   const log = (message: string): void => post({ type: 'log', message })
   const bootstrapPromise = fetchGuestBootstrapAssets(log)
 
+  await hostTools.cleanup()
   netStack?.close()
   const stack = createFknNetStack({ log })
   netStack = stack
@@ -82,8 +153,9 @@ async function bootVm(cols: number, rows: number): Promise<void> {
       distro: '/distros/alpine.erofs',
       net: stack,
       mounts: {
-        '/home/user/files': memFs,
+        [WORKSPACE_MOUNT_PATH]: memFs,
       },
+      commands: hostTools.commands,
       memoryMiB: 512,
       consoleSize: { cols, rows },
       log,
@@ -211,6 +283,11 @@ async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<v
         break
       }
       case 'shutdown': {
+        await hostTools.cleanup()
+        for (const pending of pendingHostReqs.values()) {
+          pending.reject(new Error('VM shutdown'))
+        }
+        pendingHostReqs.clear()
         await workspace.flush()
         workspace.dispose()
         if (netStack) {
@@ -278,6 +355,18 @@ self.addEventListener('message', (event: MessageEvent<MainToWorker>) => {
   }
   if (msg.type === 'net:account-changed') {
     netStack?.onAccountChanged(msg.signedIn)
+    return
+  }
+  if (msg.type === 'host:response') {
+    const pending = pendingHostReqs.get(msg.reqId)
+    if (!pending) return
+    pendingHostReqs.delete(msg.reqId)
+    if (msg.ok) {
+      pending.resolve(msg.result)
+    } else {
+      const err = Object.assign(new Error(msg.error), msg.code ? { code: msg.code } : undefined)
+      pending.reject(err)
+    }
     return
   }
   if (msg.type === 'rpc') {

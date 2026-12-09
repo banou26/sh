@@ -259,8 +259,13 @@ async function testChromium(baseUrl) {
     const layout = await page.evaluate(() => {
       const chrome = document.querySelector('header, aside, #sidebar, .topbar')
       const rect = document.getElementById('terminal-wrap')?.getBoundingClientRect()
+      const hiddenAtRest = ['drop-overlay', 'action-prompt', 'toast'].every((id) => {
+        const el = document.getElementById(id)
+        return Boolean(el && el.hidden && getComputedStyle(el).display === 'none')
+      })
       return {
         hasChrome: chrome !== null,
+        hiddenAtRest,
         rect: rect ? { top: rect.top, left: rect.left, width: rect.width, height: rect.height } : null,
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
@@ -268,6 +273,7 @@ async function testChromium(baseUrl) {
     })
     assert(
       !layout.hasChrome &&
+        layout.hiddenAtRest &&
         layout.rect &&
         layout.rect.top === 0 &&
         layout.rect.left === 0 &&
@@ -437,6 +443,244 @@ async function testChromium(baseUrl) {
     assert(
       ddBench.exitCode === 0 && ddBench.stdout.includes('080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e'),
       `dd bench failed: ${JSON.stringify(ddBench)}`,
+    )
+
+    // CLI help override, drag-and-drop upload overlay, download CLI, and fsaa CLI
+    const helpCheck = await page.evaluate(async () => {
+      const mainHelp = await window.__shSpike.exec('sh', ['-lc', 'help'])
+      const fsaaHelp = await window.__shSpike.exec('help', ['fsaa'])
+      return { mainHelp, fsaaHelp }
+    })
+    assert(
+      helpCheck.mainHelp.exitCode === 0 &&
+        helpCheck.mainHelp.stdout.includes('download <path>') &&
+        helpCheck.mainHelp.stdout.includes('fsaa <path>') &&
+        helpCheck.fsaaHelp.exitCode === 0 &&
+        helpCheck.fsaaHelp.stdout.includes('File System Access API'),
+      `Chromium help check failed: ${JSON.stringify(helpCheck)}`,
+    )
+
+    await page.evaluate(() => {
+      const dt = new DataTransfer()
+      dt.items.add(new File(['hello from drop\n'], 'dropped.txt', { type: 'text/plain' }))
+      window.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    })
+    const overlayVisible = await page.evaluate(() => {
+      const el = document.getElementById('drop-overlay')
+      return Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none')
+    })
+    assert(overlayVisible, 'Chromium drop-overlay did not appear on dragenter')
+
+    await page.evaluate(() => {
+      const dt = new DataTransfer()
+      dt.items.add(new File(['hello from drop\n'], 'dropped.txt', { type: 'text/plain' }))
+      window.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    })
+    await page.waitForFunction(
+      () => {
+        const overlay = document.getElementById('drop-overlay')
+        const toast = document.getElementById('toast')
+        return Boolean(
+          overlay?.hidden &&
+            toast &&
+            !toast.hidden &&
+            toast.textContent?.includes('Uploaded') &&
+            toast.textContent?.includes('dropped.txt'),
+        )
+      },
+      null,
+      { timeout: 10_000 },
+    )
+    const droppedRead = await page.evaluate(async () => {
+      return await window.__shSpike.exec('cat', ['/home/user/files/dropped.txt'])
+    })
+    assert(
+      droppedRead.exitCode === 0 && droppedRead.stdout === 'hello from drop\n',
+      `Chromium dropped file read failed: ${JSON.stringify(droppedRead)}`,
+    )
+
+    await page.evaluate(() => window.__shSpike.clearLastDownload())
+    const dlFileRes = await page.evaluate(async () => {
+      return await window.__shSpike.exec('sh', [
+        '-c',
+        "printf 'dl-file-payload\\n' > /tmp/dl-test.txt && download /tmp/dl-test.txt",
+      ])
+    })
+    const dlFile = await page.evaluate(() => {
+      const d = window.__shSpike.getLastDownload()
+      return d ? { filename: d.filename, size: d.size, text: new TextDecoder().decode(d.data) } : null
+    })
+    assert(
+      dlFileRes.exitCode === 0 &&
+        dlFile?.filename === 'dl-test.txt' &&
+        dlFile?.text === 'dl-file-payload\n',
+      `Chromium download file failed: res=${JSON.stringify(dlFileRes)} dl=${JSON.stringify(dlFile)}`,
+    )
+
+    await page.evaluate(() => window.__shSpike.clearLastDownload())
+    const dlDirRes = await page.evaluate(async () => {
+      return await window.__shSpike.exec('sh', [
+        '-c',
+        "mkdir -p /tmp/dl-dir/sub && printf 'dir-item\\n' > /tmp/dl-dir/sub/note.txt && download /tmp/dl-dir",
+      ])
+    })
+    const dlDir = await page.evaluate(() => {
+      const d = window.__shSpike.getLastDownload()
+      return d ? { filename: d.filename, mimeType: d.mimeType, size: d.size, head: Array.from(d.data.slice(0, 2)) } : null
+    })
+    assert(
+      dlDirRes.exitCode === 0 &&
+        dlDir?.filename === 'dl-dir.tar.gz' &&
+        dlDir?.head[0] === 0x1f &&
+        dlDir?.head[1] === 0x8b &&
+        dlDir.size > 20,
+      `Chromium download dir failed: res=${JSON.stringify(dlDirRes)} dl=${JSON.stringify(dlDir)}`,
+    )
+
+    const fsaaRes = await page.evaluate(async () => {
+      const win = window
+      const origPicker = win.showDirectoryPicker
+      const makeDir = (name, seed) => {
+        const children = new Map()
+        const makeFile = (fname, text) => {
+          let bytes = new TextEncoder().encode(text)
+          let lm = Date.now()
+          return {
+            kind: 'file',
+            name: fname,
+            getFile: async () => new File([bytes.slice()], fname, { lastModified: lm }),
+            createWritable: async () => {
+              const chunks = []
+              return {
+                write: async (c) => chunks.push(typeof c === 'string' ? new TextEncoder().encode(c) : new Uint8Array(c)),
+                close: async () => {
+                  const total = chunks.reduce((s, c) => s + c.byteLength, 0)
+                  const out = new Uint8Array(total)
+                  let off = 0
+                  for (const c of chunks) {
+                    out.set(c, off)
+                    off += c.byteLength
+                  }
+                  bytes = out
+                  lm = Date.now()
+                },
+              }
+            },
+          }
+        }
+        for (const [k, v] of Object.entries(seed)) {
+          children.set(k, makeFile(k, v))
+        }
+        return {
+          kind: 'directory',
+          name,
+          children,
+          getFileHandle: async (fname, opts) => {
+            const cur = children.get(fname)
+            if (cur) {
+              if (cur.kind !== 'file') throw new DOMException('dir', 'TypeMismatchError')
+              return cur
+            }
+            if (!opts?.create) throw new DOMException('missing', 'NotFoundError')
+            const f = makeFile(fname, '')
+            children.set(fname, f)
+            return f
+          },
+          getDirectoryHandle: async (dname, opts) => {
+            const cur = children.get(dname)
+            if (cur) {
+              if (cur.kind !== 'directory') throw new DOMException('file', 'TypeMismatchError')
+              return cur
+            }
+            if (!opts?.create) throw new DOMException('missing', 'NotFoundError')
+            const d = makeDir(dname, {})
+            children.set(dname, d)
+            return d
+          },
+          removeEntry: async (ename) => {
+            if (!children.delete(ename)) throw new DOMException('missing', 'NotFoundError')
+          },
+          entries: async function* () {
+            for (const pair of children.entries()) yield pair
+          },
+        }
+      }
+
+      const hostDir = makeDir('local-share', { 'hello-host.txt': 'from real host\n' })
+      win.showDirectoryPicker = async () => hostDir
+      try {
+        const m = await win.__shSpike.exec('fsaa', ['/home/user/local'])
+        const rw = await win.__shSpike.exec('sh', [
+          '-c',
+          'cat /home/user/local/hello-host.txt && printf "written by linux\\n" > /home/user/local/from-guest.txt',
+        ])
+        const hostWrote = await (await hostDir.children.get('from-guest.txt').getFile()).text()
+        const st = await win.__shSpike.exec('fsaa', ['status'])
+        const um = await win.__shSpike.exec('fsaa', ['unmount', '/home/user/local'])
+        return { m, rw, hostWrote, st, um }
+      } finally {
+        win.showDirectoryPicker = origPicker
+      }
+    })
+    assert(
+      fsaaRes.m.exitCode === 0 &&
+        fsaaRes.m.stdout.includes('mounted "local-share"') &&
+        fsaaRes.rw.exitCode === 0 &&
+        fsaaRes.rw.stdout === 'from real host\n' &&
+        fsaaRes.hostWrote === 'written by linux\n' &&
+        fsaaRes.st.stdout.includes('/home/user/local <-> local-share (rw)') &&
+        fsaaRes.um.exitCode === 0,
+      `Chromium fsaa direct check failed: ${JSON.stringify(fsaaRes)}`,
+    )
+
+    // Test SecurityError fallback prompt for fsaa
+    await page.evaluate(() => {
+      const win = window
+      win.__origPickerForTest = win.showDirectoryPicker
+      let calls = 0
+      const makeDir = (name) => {
+        const children = new Map()
+        return {
+          kind: 'directory',
+          name,
+          getFileHandle: async () => {
+            throw new DOMException('missing', 'NotFoundError')
+          },
+          getDirectoryHandle: async () => {
+            throw new DOMException('missing', 'NotFoundError')
+          },
+          removeEntry: async () => {
+            throw new DOMException('missing', 'NotFoundError')
+          },
+          entries: async function* () {},
+        }
+      }
+      win.showDirectoryPicker = async () => {
+        calls++
+        if (calls === 1) throw new DOMException('User activation required', 'SecurityError')
+        return makeDir('prompted-share')
+      }
+      win.__pendingPromptFsaa = win.__shSpike.exec('fsaa', ['/home/user/prompted'])
+    })
+    await page.waitForSelector('#action-prompt:not([hidden])', { timeout: 5_000 })
+    await page.click('#action-prompt-confirm')
+    const promptedRes = await page.evaluate(async () => {
+      const win = window
+      try {
+        const res = await win.__pendingPromptFsaa
+        const um = await win.__shSpike.exec('fsaa', ['unmount', '/home/user/prompted'])
+        return { res, um }
+      } finally {
+        win.showDirectoryPicker = win.__origPickerForTest
+        delete win.__origPickerForTest
+        delete win.__pendingPromptFsaa
+      }
+    })
+    assert(
+      promptedRes.res.exitCode === 0 &&
+        promptedRes.res.stdout.includes('mounted "prompted-share"') &&
+        promptedRes.um.exitCode === 0,
+      `Chromium fsaa SecurityError prompt fallback failed: ${JSON.stringify(promptedRes)}`,
     )
 
     assert(pageErrors.length === 0, `Chromium pageerrors: ${JSON.stringify(pageErrors)}`)

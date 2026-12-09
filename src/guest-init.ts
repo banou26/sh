@@ -13,19 +13,25 @@ export const DEFAULT_SYSCTL_CONF = [
   '',
 ].join('\n')
 
+/** Shell profile snippet so interactive shells route `help` to the sh CLI guide instead of ash's builtin. */
+export const SH_TOOLS_PROFILE_SCRIPT = 'help() { /run/kw/bin/help "$@"; }\n'
+
 /** Host-fetched assets staged into the guest during boot initialization. */
 export interface GuestBootstrapAssets {
   busyboxSuidApk: Uint8Array | null
 }
 
-/** Build the POSIX shell command that configures sysctls, `/etc/hosts`, and offline `busybox-suid`. */
+/** Build the POSIX shell command that configures sysctls, `/etc/hosts`, profile hooks, and offline `busybox-suid`. */
 export function buildGuestInitScript(hasBusyboxSuidApk: boolean): string {
   const lines = [
     'set -u',
     'rc=0',
-    'mkdir -p /etc/sysctl.d',
+    'mkdir -p /etc/sysctl.d /etc/profile.d',
     "cat <<'EOF' > /etc/sysctl.d/99-sh-defaults.conf || rc=1",
     DEFAULT_SYSCTL_CONF.trimEnd(),
+    'EOF',
+    "cat <<'EOF' > /etc/profile.d/kw-sh-tools.sh || rc=1",
+    SH_TOOLS_PROFILE_SCRIPT.trimEnd(),
     'EOF',
     'sysctl -p /etc/sysctl.d/99-sh-defaults.conf >/dev/null || rc=1',
     'if [ ! -e /etc/hosts ]; then',

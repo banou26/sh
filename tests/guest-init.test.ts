@@ -4,6 +4,7 @@ import {
   buildGuestInitScript,
   DEFAULT_SYSCTL_CONF,
   initGuestEnvironment,
+  SH_TOOLS_PROFILE_SCRIPT,
 } from '../src/guest-init.ts'
 
 describe('guest-init', () => {
@@ -12,6 +13,9 @@ describe('guest-init', () => {
     expect(script).toContain('set -u')
     expect(script).not.toContain('set -eu')
     expect(script).toContain('/etc/sysctl.d/99-sh-defaults.conf')
+    expect(script).toContain('/etc/profile.d/kw-sh-tools.sh')
+    expect(script).toContain('help() { /run/kw/bin/help "$@"; }')
+    expect(SH_TOOLS_PROFILE_SCRIPT).toContain('/run/kw/bin/help')
     expect(script).toContain('net.ipv4.ping_group_range = 0 2147483647')
     expect(script).toContain('fs.inotify.max_user_watches = 524288')
     expect(script).toContain('fs.inotify.max_user_instances = 512')
