@@ -256,7 +256,27 @@ async function testChromium(baseUrl) {
     const support = await page.evaluate(() => window.__shSpike.getSupport())
     assert(support?.ok === true, `Chromium support failed: ${JSON.stringify(support)}`)
 
-    // Interactive PTY + resize
+    const layout = await page.evaluate(() => {
+      const chrome = document.querySelector('header, aside, #sidebar, .topbar')
+      const rect = document.getElementById('terminal-wrap')?.getBoundingClientRect()
+      return {
+        hasChrome: chrome !== null,
+        rect: rect ? { top: rect.top, left: rect.left, width: rect.width, height: rect.height } : null,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+      }
+    })
+    assert(
+      !layout.hasChrome &&
+        layout.rect &&
+        layout.rect.top === 0 &&
+        layout.rect.left === 0 &&
+        Math.abs(layout.rect.width - layout.innerWidth) <= 1 &&
+        Math.abs(layout.rect.height - layout.innerHeight) <= 1,
+      `Chromium expected fullscreen terminal without chrome, got ${JSON.stringify(layout)}`,
+    )
+
+    // Interactive PTY + resize via viewport change
     const sizeBefore = await page.evaluate(() => window.__shSpike.getTerminalSize())
     await page.click('#terminal')
     await page.evaluate(() => window.__shSpike.clearPtyTranscript())
@@ -267,21 +287,35 @@ async function testChromium(baseUrl) {
       sizeBefore,
       { timeout: 10_000 },
     )
-    await page.evaluate(() => window.__shSpike.toggleSidebar())
+    await page.setViewportSize({ width: 1520, height: 800 })
     await page.waitForFunction((prev) => window.__shSpike.getTerminalSize().cols > prev, sizeBefore.cols, {
       timeout: 5_000,
     })
     const sizeAfter = await page.evaluate(() => window.__shSpike.getTerminalSize())
-    await page.evaluate(() => window.__shSpike.toggleSidebar())
+    await page.evaluate(() => window.__shSpike.clearPtyTranscript())
+    await page.keyboard.type('stty size', { delay: 15 })
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(
+      ({ cols, rows }) => window.__shSpike.getPtyTranscript().includes(`${rows} ${cols}`),
+      sizeAfter,
+      { timeout: 10_000 },
+    )
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.waitForFunction((prev) => window.__shSpike.getTerminalSize().cols === prev, sizeBefore.cols, {
+      timeout: 5_000,
+    })
 
     // Bidirectional 9p + chmod 600 + dir + symlink + delete
     await page.evaluate(async () => {
       await window.__shSpike.writeHostFile('/from-host.txt', 'hello-from-host')
       await window.__shSpike.writeHostFile('/test_ed25519', 'dummy-key-material\n')
-      await window.__shSpike.refreshSidebar()
     })
-    await page.waitForSelector('.file-row[data-path="/from-host.txt"]', { timeout: 5_000 })
-    await page.waitForSelector('.file-row[data-path="/test_ed25519"]', { timeout: 5_000 })
+    const initialEntries = await page.evaluate(() => window.__shSpike.listFiles('/'))
+    assert(
+      initialEntries.some((e) => e.path === '/from-host.txt') &&
+        initialEntries.some((e) => e.path === '/test_ed25519'),
+      `Chromium host listFiles check failed: ${JSON.stringify(initialEntries)}`,
+    )
 
     const guestPrep = await page.evaluate(async () => {
       return await window.__shSpike.exec('sh', [
@@ -298,11 +332,20 @@ async function testChromium(baseUrl) {
     })
     assert(guestPrep.exitCode === 0 && guestPrep.stdout.trim() === '600', `Chromium 9p prep failed: ${JSON.stringify(guestPrep)}`)
 
-    await page.waitForSelector('.file-row[data-path="/from-guest.txt"]', { timeout: 5_000 })
-    await page.waitForSelector('.file-row[data-path="/emptydir"]', { timeout: 5_000 })
-    await page.waitForSelector('.file-row[data-path="/link.txt"]', { timeout: 5_000 })
-    const modeText = await page.textContent('.file-row[data-path="/test_ed25519"] .file-mode')
-    assert(modeText?.trim() === '600', `Expected sidebar mode badge 600, got ${modeText}`)
+    const guestEntries = await page.evaluate(() => window.__shSpike.listFiles('/'))
+    const edEntry = guestEntries.find((e) => e.path === '/test_ed25519')
+    const dirEntry = guestEntries.find((e) => e.path === '/emptydir')
+    const linkEntry = guestEntries.find((e) => e.path === '/link.txt')
+    assert(
+      guestEntries.some((e) => e.path === '/from-guest.txt') &&
+        dirEntry?.type === 'dir' &&
+        linkEntry?.type === 'symlink' &&
+        linkEntry?.target === 'from-guest.txt' &&
+        edEntry &&
+        (edEntry.mode & 0o777) === 0o600 &&
+        !guestEntries.some((e) => e.path === '/hello.txt'),
+      `Chromium guest listFiles check failed: ${JSON.stringify(guestEntries)}`,
+    )
 
     await page.evaluate(async () => await window.__shSpike.flushFs())
 

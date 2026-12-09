@@ -112,7 +112,6 @@ try {
         canvas: canvas ? { width: canvas.width, height: canvas.height } : null,
         transcript: window.__shSpike.getPtyTranscript(),
         timings: window.__shSpike.getTimings(),
-        status: document.getElementById('status')?.textContent,
       }
     })
     console.error('[spike] boot prompt check failed:', JSON.stringify(diag))
@@ -126,7 +125,7 @@ try {
   // Wait for ash to finish consuming Ghostty's automatic \x1b[row;colR DSR reply.
   await new Promise((r) => setTimeout(r, 300))
 
-  // Proof 2: Interactive PTY + resize via sidebar toggle
+  // Proof 2: Interactive PTY + resize via viewport change
   const sizeBefore = await page.evaluate(() => window.__shSpike.getTerminalSize())
   await page.click('#terminal')
   await page.evaluate(() => {
@@ -150,7 +149,7 @@ try {
     throw err
   }
 
-  await page.evaluate(() => window.__shSpike.toggleSidebar())
+  await page.setViewportSize({ width: 1520, height: 800 })
   await page.waitForFunction(
     (prevCols) => window.__shSpike.getTerminalSize().cols > prevCols,
     sizeBefore.cols,
@@ -169,18 +168,24 @@ try {
     sizeAfter,
     { timeout: 10_000 },
   )
-  await page.evaluate(() => window.__shSpike.toggleSidebar())
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.waitForFunction((prev) => window.__shSpike.getTerminalSize().cols === prev, sizeBefore.cols, {
+    timeout: 5_000,
+  })
   console.error('[spike] proof 2 passed:', JSON.stringify({ sizeBefore, sizeAfter }))
 
-  // Proof 3: Bidirectional 9p file sidebar + chmod 600 check
+  // Proof 3: Bidirectional 9p filesystem + chmod 600 check
   await page.evaluate(async () => {
     await window.__shSpike.writeHostFile('/from-host.txt', 'hello-from-host')
     await window.__shSpike.writeHostFile('/test_ed25519', 'dummy-key-material\n')
-    await window.__shSpike.refreshSidebar()
   })
 
-  await page.waitForSelector('.file-row[data-path="/from-host.txt"]', { timeout: 5_000 })
-  await page.waitForSelector('.file-row[data-path="/test_ed25519"]', { timeout: 5_000 })
+  const initialEntries = await page.evaluate(() => window.__shSpike.listFiles('/'))
+  assert(
+    initialEntries.some((e) => e.path === '/from-host.txt') &&
+      initialEntries.some((e) => e.path === '/test_ed25519'),
+    `Host->ListFiles check failed: ${JSON.stringify(initialEntries)}`,
+  )
 
   const guestRead = await page.evaluate(async () => {
     return await window.__shSpike.exec('cat', ['/home/user/files/from-host.txt'])
@@ -202,7 +207,14 @@ try {
   })
   assert(guestWrite.exitCode === 0, `Guest write failed: ${JSON.stringify(guestWrite)}`)
 
-  await page.waitForSelector('.file-row[data-path="/from-guest.txt"]', { timeout: 5_000 })
+  const afterEntries = await page.evaluate(() => window.__shSpike.listFiles('/'))
+  const edEntry = afterEntries.find((e) => e.path === '/test_ed25519')
+  assert(
+    afterEntries.some((e) => e.path === '/from-guest.txt') &&
+      edEntry &&
+      (edEntry.mode & 0o777) === 0o600,
+    `Guest->Host listFiles check failed: ${JSON.stringify(afterEntries)}`,
+  )
   const hostReadText = await page.evaluate(async () => {
     const bytes = await window.__shSpike.readHostFile('/from-guest.txt')
     return new TextDecoder().decode(new Uint8Array(bytes))
