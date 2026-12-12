@@ -367,6 +367,9 @@ export function createWorkspaceEngine(
 
   const persistLocked = async (): Promise<boolean> => {
     const now = Date.now()
+    // A change always supersedes the version it was made from, even when that version came from a clock ahead of ours.
+    const stampAfter = (prev: PersistedEntry | undefined): number =>
+      prev ? Math.max(now, entryTimestamp(prev) + 1) : now
     const live = collectLiveTree()
     const tabEntries: Record<string, PersistedEntry> = {}
     const pendingBlobs: Array<{ sha256: string; bytes: Uint8Array; path: string }> = []
@@ -406,7 +409,7 @@ export function createWorkspaceEngine(
                 mode: node.mode,
                 size: node.size,
                 mtimeMs: node.mtimeMs,
-                updatedAt: now,
+                updatedAt: stampAfter(prev),
                 sha256: hash,
                 blobKey: prev.blobKey,
               }
@@ -418,7 +421,7 @@ export function createWorkspaceEngine(
             mode: node.mode,
             size: node.size,
             mtimeMs: node.mtimeMs,
-            updatedAt: now,
+            updatedAt: stampAfter(prev),
             sha256: hash,
             blobKey: createCloudBlobKey(),
           }
@@ -433,7 +436,7 @@ export function createWorkspaceEngine(
             type: 'dir',
             mode: node.mode,
             mtimeMs: node.mtimeMs,
-            updatedAt: now,
+            updatedAt: stampAfter(prev),
           }
           localChanged = true
         }
@@ -451,7 +454,7 @@ export function createWorkspaceEngine(
             target: node.target,
             mode: node.mode,
             mtimeMs: node.mtimeMs,
-            updatedAt: now,
+            updatedAt: stampAfter(prev),
           }
           localChanged = true
         }
@@ -465,7 +468,7 @@ export function createWorkspaceEngine(
         tabEntries[path] = prev
         continue
       }
-      tabEntries[path] = { type: 'deleted', deletedAt: now }
+      tabEntries[path] = { type: 'deleted', deletedAt: stampAfter(prev) }
       localChanged = true
     }
 

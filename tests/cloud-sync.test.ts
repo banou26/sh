@@ -797,6 +797,36 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     }
   })
 
+  it('keeps an edit and a delete made over a version from a clock an hour ahead', async () => {
+    const cloud = new FakeCloudStore()
+    const devX = await makeDevice()
+    const devY = await makeDevice()
+    const realNow = Date.now
+    const hourAhead = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 3_600_000)
+    devX.memFs.writeFile('/doc.txt', 'v1 from x', { mode: 0o644 })
+    devX.memFs.writeFile('/gone.txt', 'v1 from x', { mode: 0o644 })
+    const syncX = createCloudSyncController(cloud.port(), devX.bridge)
+    await syncX.start()
+    hourAhead.mockRestore()
+
+    const syncY = createCloudSyncController(cloud.port(), devY.bridge)
+    await syncY.start()
+    devY.memFs.writeFile('/doc.txt', 'v2 from y', { mode: 0o644 })
+    devY.memFs.rm('/gone.txt')
+    await syncY.syncNow()
+    await syncX.syncNow()
+
+    for (const dev of [devX, devY]) {
+      expect(dev.memFs.readText('/doc.txt')).toBe('v2 from y')
+      expect(dev.memFs.exists('/gone.txt')).toBe(false)
+    }
+
+    syncX.stop()
+    syncY.stop()
+    devX.engine.dispose()
+    devY.engine.dispose()
+  })
+
   it('stops retrying a manifest write that keeps conflicting', async () => {
     const random = vi.spyOn(Math, 'random').mockReturnValue(0)
     try {
