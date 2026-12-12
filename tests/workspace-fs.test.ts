@@ -66,12 +66,13 @@ class MockBlobStore implements WorkspaceBlobStore {
 
 class InMemoryFileHandle {
   bytes: Uint8Array
+  createSyncAccessHandle?: () => Promise<unknown>
   constructor(initial = new Uint8Array()) {
     this.bytes = initial
   }
   async getFile() {
     const copy = this.bytes
-    return { arrayBuffer: async () => copy.slice().buffer }
+    return { size: copy.byteLength, arrayBuffer: async () => copy.slice().buffer }
   }
   async createWritable() {
     let chunks: Uint8Array[] = []
@@ -130,13 +131,17 @@ afterEach(() => {
   Object.defineProperty(globalThis, 'navigator', { value: origNavigator, configurable: true })
 })
 
+const useInMemoryOpfs = (storageRoot: InMemoryDirHandle): void => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { storage: { getDirectory: async () => storageRoot } },
+    configurable: true,
+  })
+}
+
 describe('OpfsStore two-slot rotation and corruption handling', () => {
   it('survives truncated slot B by falling back to slot A, and detects total corruption without wiping', async () => {
     const storageRoot = new InMemoryDirHandle()
-    Object.defineProperty(globalThis, 'navigator', {
-      value: { storage: { getDirectory: async () => storageRoot } },
-      configurable: true,
-    })
+    useInMemoryOpfs(storageRoot)
 
     const opfs = new OpfsStore()
     expect(await opfs.readManifest()).toEqual({ kind: 'empty' })
@@ -162,6 +167,39 @@ describe('OpfsStore two-slot rotation and corruption handling', () => {
     // Corrupt remaining slot -> returns 'corrupt' instead of 'empty'.
     rootDir.files.get('meta-a.json')!.bytes = new TextEncoder().encode('truncated')
     expect(await opfs.readManifest()).toEqual({ kind: 'corrupt' })
+  })
+
+  it('keeps a committed blob when a copy of its file is persisted and the tab dies mid-write', async () => {
+    const storageRoot = new InMemoryDirHandle()
+    useInMemoryOpfs(storageRoot)
+    const memFs = new MemoryFs()
+    const engine = createWorkspaceEngine(memFs, new OpfsStore())
+    await engine.hydrate()
+    memFs.writeFile('/a.txt', 'precious', { mode: 0o644 })
+    await engine.flush()
+
+    // The worker writes through a sync access handle: model the process dying right after its truncate(0).
+    for (const file of storageRoot.dirs.get('sh-v1')!.dirs.get('blobs')!.files.values()) {
+      file.createSyncAccessHandle = async () => ({
+        truncate: () => {
+          file.bytes = new Uint8Array()
+        },
+        write: () => {
+          throw new Error('killed')
+        },
+        flush: () => {},
+        close: () => {},
+      })
+    }
+    memFs.writeFile('/b.txt', memFs.readFile('/a.txt'), { mode: 0o644 })
+    await engine.flush()
+    engine.dispose()
+
+    const reloaded = new MemoryFs()
+    const next = createWorkspaceEngine(reloaded, new OpfsStore())
+    await next.hydrate()
+    expect(reloaded.exists('/a.txt') && reloaded.readText('/a.txt')).toBe('precious')
+    next.dispose()
   })
 })
 

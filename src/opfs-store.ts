@@ -210,6 +210,9 @@ export class OpfsStore implements WorkspaceBlobStore {
     return this.#enqueueIo(async () => {
       const { blobs } = await this.#dirs(true)
       const handle = (await blobs.getFileHandle(blobName, { create: true })) as SyncHandleCapable
+      // Blob names are content hashes, so an existing blob of the right size already holds these bytes, and a
+      // manifest may reference it: rewriting it in place would truncate it first, and a crash there loses that file.
+      if ((await handle.getFile()).size === data.byteLength) return
       await this.#writeFileBytes(handle, data)
     })
   }
