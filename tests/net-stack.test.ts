@@ -719,6 +719,60 @@ describe('FknNetStack', () => {
     }
   })
 
+  it('answers SERVFAIL, not an empty NOERROR, when the DNS forward fails for a type only upstream can answer', () => {
+    vi.useFakeTimers()
+    const udp = new MockUdpTransport()
+    const backend = noopBackend()
+    const stack = new FknNetStack({ backend, udp, dnsUpstreams: ['1.1.1.1', '8.8.8.8'], dnsTimeoutMs: 20 })
+    const out = attachCapture(stack)
+    const ask = (txid: number, qtype: number) =>
+      stack.send(
+        buildEthIpv4({
+          src: '10.0.2.15',
+          dst: '10.0.2.3',
+          proto: 17,
+          payload: buildUdp(51003, 53, buildDnsQuery(txid, 'example.com', qtype)),
+        }),
+      )
+    const lastReply = () => {
+      const dns = parseFrame(out.at(-1)!).payload!.subarray(8)
+      return {
+        txid: (dns[0]! << 8) | dns[1]!,
+        qr: (dns[2]! & 0x80) !== 0,
+        rcode: dns[3]! & 0x0f,
+        ancount: (dns[6]! << 8) | dns[7]!,
+      }
+    }
+
+    try {
+      ask(0x1111, 16)
+      vi.advanceTimersByTime(19)
+      expect(udp.sockets[0]!.sent.map((s) => s.address)).toEqual(['1.1.1.1'])
+      vi.advanceTimersByTime(1)
+      expect(udp.sockets[0]!.sent.map((s) => s.address)).toEqual(['1.1.1.1', '8.8.8.8'])
+      expect(out.length).toBe(0)
+      vi.advanceTimersByTime(20)
+      expect(out.length).toBe(1)
+      expect(lastReply()).toEqual({ txid: 0x1111, qr: true, rcode: 2, ancount: 0 })
+
+      ask(0x2222, 15)
+      udp.sockets[0]!.events.onError(new Error('WebVPN session closed'))
+      expect(out.length).toBe(2)
+      expect(lastReply()).toEqual({ txid: 0x2222, qr: true, rcode: 2, ancount: 0 })
+
+      // AAAA keeps the empty answer: musl's getaddrinfo fails outright when either A or AAAA is SERVFAIL.
+      ask(0x3333, 28)
+      udp.sockets[1]!.events.onError(new Error('WebVPN session closed'))
+      expect(out.length).toBe(3)
+      expect(lastReply()).toEqual({ txid: 0x3333, qr: true, rcode: 0, ancount: 0 })
+      expect(backend.lookup).not.toHaveBeenCalled()
+      expect(stack.stats.dns).toBe(3)
+    } finally {
+      stack.close()
+      vi.useRealTimers()
+    }
+  })
+
   it('cleans up cleanly if udpTransport.createSocket throws synchronously', () => {
     let shouldThrow = true
     const mock = new MockUdpTransport()

@@ -1251,11 +1251,23 @@ export class FknNetStack extends NetStack {
     if (this.pendingDns.get(pending.upstreamTxId) !== pending) return
     this.pendingDns.delete(pending.upstreamTxId)
     clearTimeout(pending.timer)
-    if (!this.closed) {
+    if (this.closed) return
+    const q = pending.questionBytes
+    const qtype = (q[q.length - 4]! << 8) | q[q.length - 3]!
+    const qclass = (q[q.length - 2]! << 8) | q[q.length - 1]!
+    // The base resolver answers A through backend.lookup and AAAA with no records (the guest has no IPv6). SERVFAIL
+    // on AAAA would fail musl's getaddrinfo even when A resolves; on any other type it makes the guest retry.
+    if (qclass === 1 && (qtype === 1 || qtype === 28)) {
       // super.dnsQuery() increments stats.dns itself, so undo our earlier count first.
       this.stats.dns = Math.max(0, this.stats.dns - 1)
       void super.dnsQuery(pending.origQuery, pending.src, pending.sport, pending.dst)
+      return
     }
+    const reply = pending.origQuery.slice(0, 12 + q.length)
+    reply[2] = 0x80 | (reply[2]! & 0x01)
+    reply[3] = 0x82
+    reply.fill(0, 6, 12)
+    this.sendUdp(pending.dst, 53, pending.src, pending.sport, reply)
   }
 
   private closePendingDns(): void {
