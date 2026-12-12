@@ -233,6 +233,11 @@ async function uploadDroppedItems({ items, skipped }: DroppedEntries): Promise<v
     return
   }
 
+  if (totalOps === 0) {
+    showToast(`Uploaded 0 file(s), skipped ${skipped.join(', ')}`, { error: true })
+    return
+  }
+
   showToast(`Uploading ${fileCount || totalOps} item(s) to ${MOUNT_ROOT}/...`, { persistMs: 0 })
   try {
     await readyPromise
@@ -240,8 +245,14 @@ async function uploadDroppedItems({ items, skipped }: DroppedEntries): Promise<v
     showToast(`Upload failed: ${err instanceof Error ? err.message : String(err)}`, { error: true })
     return
   }
+  // A restarted VM hydrates its workspace from storage and would drop what is written before that.
+  const gen = sessionGen
   let uploadedFiles = 0
   for (const item of items) {
+    if (sessionGen !== gen) {
+      showToast(`Upload stopped after ${uploadedFiles} file(s): the shell restarted`, { error: true })
+      return
+    }
     if (skipped.some((path) => item.relPath.startsWith(`${path}/`))) continue
     const target = joinMemPath('/', item.relPath)
     try {

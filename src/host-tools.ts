@@ -171,6 +171,8 @@ How to upload:
   - Files land under /home/user/files/ preserving dropped directory trees.
   - Dragging does not inject keystrokes into your active terminal program, so
     you can safely upload while running vim, less, htop, or other TUIs.
+  - A dropped file replaces an existing file with the same name.
+  - Maximum total drop size: 128 MiB.
 `,
   files: `files - persistence and browser storage layout
 

@@ -285,6 +285,38 @@ describe('drag and drop upload', () => {
     expect(fs.exists('/locked')).toBe(false)
   })
 
+  it('stops a drop when the shell restarts mid-upload instead of writing into the new VM', async () => {
+    const fs = new MemoryFs()
+    const calls = serveWorkspace(fs)
+    const app = await loadMain()
+    app.ready()
+    const answer = h.answerRpc
+    h.answerRpc = (worker, msg) => {
+      answer(worker, msg)
+      if (msg.method === 'fs:write' && msg.path === '/a.txt') {
+        worker.emit({ type: 'pty:exit', summary: 'exit 0' })
+        app.term.type('\r')
+      }
+    }
+
+    app.dropEntries([fileEntry('a.txt'), fileEntry('b.txt'), fileEntry('c.txt')])
+
+    await vi.waitFor(() => expect(app.toast.textContent).toMatch(/^Upload stopped/))
+    expect(app.toast.textContent).toBe('Upload stopped after 1 file(s): the shell restarted')
+    expect(calls.filter((call) => call.startsWith('fs:write'))).toEqual(['fs:write /a.txt'])
+  })
+
+  it('reports a drop whose every entry is unreadable without waiting for the VM', async () => {
+    const calls = serveWorkspace(new MemoryFs())
+    const app = await loadMain()
+
+    app.dropEntries([dirEntry('locked', 'unreadable')])
+
+    await vi.waitFor(() => expect(app.toast.textContent).toBe('Uploaded 0 file(s), skipped locked'))
+    expect(app.toast.classes.has('is-error')).toBe(true)
+    expect(calls).toEqual([])
+  })
+
   it('refuses a drop over 128 MiB in total without reading any file', async () => {
     const calls = serveWorkspace(new MemoryFs())
     const app = await loadMain()
