@@ -101,9 +101,11 @@ function makeFakeBridge(opts: {
   bridge: HostToolsBridge
   downloads: Array<{ filename: string; data: Uint8Array; mimeType: string }>
   releasedIds: number[]
+  picks: string[]
 } {
   const downloads: Array<{ filename: string; data: Uint8Array; mimeType: string }> = []
   const releasedIds: number[] = []
+  const picks: string[] = []
   const servers = new Map<number, ReturnType<typeof createFsaaRpcServer>>()
   let nextId = 1
 
@@ -111,7 +113,8 @@ function makeFakeBridge(opts: {
     async downloadFile(filename, data, mimeType) {
       downloads.push({ filename, data: new Uint8Array(data), mimeType })
     },
-    async pickFsaaDirectory(_mountPath, readOnly) {
+    async pickFsaaDirectory(mountPath, readOnly) {
+      picks.push(mountPath)
       if (opts.pickError) throw opts.pickError
       const dir = opts.dir ?? new SimpleDir('host-folder')
       const mountId = nextId++
@@ -136,7 +139,7 @@ function makeFakeBridge(opts: {
       return res.result
     },
   }
-  return { bridge, downloads, releasedIds }
+  return { bridge, downloads, releasedIds, picks }
 }
 
 describe('host-tools helpers', () => {
@@ -517,15 +520,7 @@ describe('host-tools guest commands', () => {
   })
 
   it('prints usage for a bare fsaa mount', async () => {
-    let pickCalls = 0
-    const { bridge: baseBridge } = makeFakeBridge()
-    const bridge: HostToolsBridge = {
-      ...baseBridge,
-      async pickFsaaDirectory(mountPath, readOnly) {
-        pickCalls++
-        return baseBridge.pickFsaaDirectory(mountPath, readOnly)
-      },
-    }
+    const { bridge, picks } = makeFakeBridge()
     let kernel: KernelInstance | null = null
     const tools = createHostTools({ getKernel: () => kernel, bridge })
     kernel = await createKernel({ commands: tools.commands })
@@ -533,8 +528,28 @@ describe('host-tools guest commands', () => {
       const res = await kernel.exec('sh', ['-c', 'cd /tmp && fsaa mount'])
       expect(res.exitCode).toBe(1)
       expect(res.stderr).toContain('Usage: fsaa [mount] <guest-path>')
-      expect(pickCalls).toBe(0)
+      expect(picks).toEqual([])
       expect((await kernel.exec('test', ['-e', '/tmp/mount'])).exitCode).not.toBe(0)
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('refuses to mount over a system path reached through a symlink', async () => {
+    const { bridge, picks } = makeFakeBridge()
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const res = await kernel.exec('sh', ['-c', 'ln -s /etc /tmp/etclink && fsaa /tmp/etclink --force'])
+      expect(res.exitCode).toBe(1)
+      expect(res.stderr).toContain('fsaa: refusing to mount over system path /etc')
+      for (const path of ['/etc', '/proc/none']) {
+        const direct = await kernel.exec('fsaa', [path, '--force'])
+        expect(direct.stderr).toContain(`fsaa: refusing to mount over system path ${path}`)
+      }
+      expect(picks).toEqual([])
     } finally {
       await tools.cleanup()
       await kernel.stop().catch(() => {})

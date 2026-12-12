@@ -544,15 +544,6 @@ export function createHostTools(opts: {
       return 1
     }
 
-    if (isBlockedFsaaMountPath(resolvedPath)) {
-      await safeWrite(
-        ctx.stderr,
-        `fsaa: refusing to mount over system path ${resolvedPath}\n`,
-        ctx.signal,
-      )
-      return 1
-    }
-
     if (pendingMountPaths.has(resolvedPath)) {
       await safeWrite(
         ctx.stderr,
@@ -582,14 +573,19 @@ export function createHostTools(opts: {
         '/bin/sh',
         [
           '-c',
-          'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -d "$1" ]; then echo NOT_DIR; elif [ ! -r "$1" ] || [ ! -x "$1" ]; then echo NOPERM; elif [ -n "$(ls -A -- "$1" 2>/dev/null)" ]; then echo NONEMPTY_DIR; else echo EMPTY_DIR; fi',
+          'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -d "$1" ]; then echo NOT_DIR; elif [ ! -r "$1" ] || [ ! -x "$1" ]; then echo NOPERM; elif [ -n "$(ls -A -- "$1" 2>/dev/null)" ]; then echo NONEMPTY_DIR; else echo EMPTY_DIR; fi; cd -- "$1" 2>/dev/null && pwd -P',
           '_',
           resolvedPath,
         ],
         { user: ctx.uid, encoding: 'utf8', signal: ctx.signal },
       )
 
-      const state = inspect.stdout.trim()
+      const [state, physicalPath] = inspect.stdout.trim().split('\n')
+      const landing = physicalPath || resolvedPath
+      if (isBlockedFsaaMountPath(landing)) {
+        await safeWrite(ctx.stderr, `fsaa: refusing to mount over system path ${landing}\n`, ctx.signal)
+        return 1
+      }
       if (state === 'NOT_DIR') {
         await safeWrite(ctx.stderr, `fsaa: ${resolvedPath}: Not a directory\n`, ctx.signal)
         return 1
