@@ -717,8 +717,8 @@ window.addEventListener('drop', (ev) => {
   if (ev.target instanceof Node && terminalWrapEl.contains(ev.target)) {
     ev.preventDefault()
     const text = ev.dataTransfer.getData('text/plain')
-    if (text && worker) {
-      sendWorker({ type: 'pty:input', data: text })
+    if (text) {
+      term.paste(text)
       term.focus()
     }
   }

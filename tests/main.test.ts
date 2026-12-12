@@ -304,6 +304,24 @@ describe('drag and drop upload', () => {
   })
 })
 
+describe('text drop', () => {
+  it('pastes dropped text, so a program with bracketed paste on gets it bracketed', async () => {
+    const app = await loadMain()
+    app.ready()
+    app.term.bracketedPaste = true
+
+    app.dispatch('drop', {
+      target: app.terminalEl,
+      dataTransfer: { types: ['text/plain'], getData: () => 'echo one\nrm -rf ~/files/tmp\n' },
+    })
+
+    expect(app.worker().posted.at(-1)).toEqual({
+      type: 'pty:input',
+      data: '\x1b[200~echo one\nrm -rf ~/files/tmp\n\x1b[201~',
+    })
+  })
+})
+
 describe('session restart', () => {
   it('restarts on Enter after a boot failure, but not after an error in a booted worker', async () => {
     const app = await loadMain()
