@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -975,6 +976,10 @@ let preview = null
 try {
   let maxAsset = null
   if (!targetUrl) {
+    // --strictPort only makes preview exit on a taken port, and waitForServer would then pass against whatever holds it.
+    await new Promise((done, fail) => {
+      const probe = createServer().once('error', fail).listen(PORT, '127.0.0.1', () => probe.close(done))
+    })
     maxAsset = checkBuildLimits(resolve(root, 'build'))
     preview = spawn('npx', ['vite', 'preview', '--host', '127.0.0.1', '--port', String(PORT), '--strictPort'], {
       cwd: root,

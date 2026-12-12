@@ -48,6 +48,26 @@ const runScript = (script: string, args: string[] = []) =>
     child.on('close', (code) => done({ code, stderr }))
   })
 
+describe('the verify scripts', () => {
+  it.each(['verify-browsers.mjs', 'verify-spike.mjs'])('%s refuses to start while another server holds its port', async (script) => {
+    let hits = 0
+    // When another process already holds the port, the script must refuse it all the same.
+    await listen(
+      (_req, res) => {
+        hits++
+        res.end('not vite preview')
+      },
+      4590,
+    ).catch(() => {})
+
+    const res = await runScript(script)
+
+    expect(res.code).not.toBe(0)
+    expect(res.stderr).toContain('EADDRINUSE')
+    expect(hits).toBe(0)
+  }, 60_000)
+})
+
 describe('verify-browsers', () => {
   it('fails when --browsers names an engine it does not know', async () => {
     const res = await runScript('verify-browsers.mjs', ['--url', await headerStub(), '--browsers', 'chrome'])

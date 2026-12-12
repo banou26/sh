@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:net'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -28,6 +29,10 @@ async function waitForServer(url, timeoutMs = 15_000) {
   throw new Error(`Server at ${url} did not become ready within ${timeoutMs} ms`)
 }
 
+// --strictPort only makes preview exit on a taken port, and waitForServer would then pass against whatever holds it.
+await new Promise((done, fail) => {
+  const probe = createServer().once('error', fail).listen(PORT, '127.0.0.1', () => probe.close(done))
+})
 const preview = spawn('npx', ['vite', 'preview', '--host', '127.0.0.1', '--port', String(PORT), '--strictPort'], {
   cwd: root,
   stdio: ['ignore', 'pipe', 'pipe'],
