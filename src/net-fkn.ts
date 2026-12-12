@@ -66,7 +66,7 @@ function connectTcpWithFailover(
   let buffered = 0
   let lastErr: Error | null = null
   let attemptIdx = 0
-  let sock = net.connect({ host: targets[0]!.host, port: targets[0]!.port })
+  let sock = net.connect({ host: targets[0]!.host, port: targets[0]!.port, allowHalfOpen: true })
 
   const closeOnce = (err: Error | null): void => {
     if (closed) return
@@ -115,7 +115,7 @@ function connectTcpWithFailover(
         try {
           targetSock.destroy()
         } catch {}
-        sock = net.connect({ host: targets[nextIdx]!.host, port: targets[nextIdx]!.port })
+        sock = net.connect({ host: targets[nextIdx]!.host, port: targets[nextIdx]!.port, allowHalfOpen: true })
         attachSocket(sock, nextIdx)
         return
       }
@@ -164,7 +164,10 @@ function connectTcpWithFailover(
       if (closed) return
       closed = true
       active.delete(conn)
-      sock.destroy()
+      // unkernel's TcpConn calls destroy() right after end() once both sides are done: a plain destroy would drop the
+      // writes still in flight and the FIN.
+      if (endedByGuest) sock.destroySoon()
+      else sock.destroy()
     },
 
     pause(): void {

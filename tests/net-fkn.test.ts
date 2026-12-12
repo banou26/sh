@@ -34,6 +34,7 @@ const state = vi.hoisted(() => ({
     closeCalls: number
     deliver: (pkt: Uint8Array) => void
   }>,
+  realConnect: null as ((opts: { host: string; port: number; allowHalfOpen?: boolean }) => unknown) | null,
 }))
 
 vi.mock('@fkn/lib/ip', () => ({
@@ -92,7 +93,8 @@ vi.mock('@fkn/lib/dns', () => ({
 }))
 
 vi.mock('@fkn/lib/net', () => ({
-  connect: vi.fn((opts: { host: string; port: number }) => {
+  connect: vi.fn((opts: { host: string; port: number; allowHalfOpen?: boolean }) => {
+    if (state.realConnect) return state.realConnect(opts)
     const sock = Object.assign(new EventEmitter(), {
       host: opts.host,
       port: opts.port,
@@ -159,6 +161,7 @@ beforeEach(() => {
   state.netSockets.length = 0
   state.dgramSockets.length = 0
   state.ipTunnels.length = 0
+  state.realConnect = null
 })
 
 describe('net-fkn adapters', () => {
@@ -309,5 +312,60 @@ describe('net-fkn adapters', () => {
     expect(frames.length).toBe(1)
     expect(ip4str(new DataView(frames[0]!.buffer).getUint32(30))).toBe('10.0.2.15')
     stack.close()
+  })
+
+  it('keeps the guest side open after a server half-close and delivers its last data and FIN', async () => {
+    const { Socket } = await vi.importActual<typeof import('@fkn/lib/net')>('@fkn/lib/net')
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder()
+    let server!: ReadableStreamDefaultController<Uint8Array>
+    const relay = { received: [] as string[], fin: false, teardown: [] as string[] }
+    const connection = {
+      localAddress: '198.18.0.2',
+      localFamily: 'IPv4',
+      localPort: 40000,
+      remoteAddress: '93.184.216.34',
+      remoteFamily: 'IPv4',
+      remotePort: 7777,
+      dataReadableStream: new ReadableStream<Uint8Array>({
+        start(c) {
+          server = c
+        },
+      }),
+      // The relay drops whatever reaches it after the socket was torn down.
+      dataWritableStream: new WritableStream<Uint8Array>({
+        write(chunk) {
+          if (relay.teardown.length === 0) relay.received.push(decoder.decode(chunk))
+        },
+        close() {
+          if (relay.teardown.length === 0) relay.fin = true
+        },
+      }),
+      end: async () => {
+        relay.teardown.push('end')
+      },
+      destroy: async () => {
+        relay.teardown.push('destroy')
+      },
+    }
+    // What the library's connect builds, with this relay connection in place of the broker's.
+    state.realConnect = (opts) =>
+      new Socket({ allowHalfOpen: opts.allowHalfOpen, connection: Promise.resolve(connection as never) })
+
+    const ev = { onConnect: vi.fn(), onData: vi.fn(), onEnd: vi.fn(), onDrain: vi.fn(), onClose: vi.fn() }
+    const conn = createFknNetBackend().connect({ host: '93.184.216.34', port: 7777 }, ev)
+    await vi.waitFor(() => expect(ev.onConnect).toHaveBeenCalled())
+    conn.write(encoder.encode('first'))
+    server.close()
+    await vi.waitFor(() => expect(ev.onEnd).toHaveBeenCalled())
+
+    // unkernel's TcpConn hands over the guest's last segment and its FIN, then destroys once both sides are done.
+    conn.write(encoder.encode('second'))
+    conn.end()
+    conn.destroy()
+    await vi.waitFor(() => expect(relay.teardown).toEqual(['end']))
+    expect(relay.received).toEqual(['first', 'second'])
+    expect(relay.fin).toBe(true)
+    expect(ev.onClose).not.toHaveBeenCalled()
   })
 })
