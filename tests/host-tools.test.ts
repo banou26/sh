@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
 import { createKernel, type Fs, type KernelInstance } from 'unkernel/node'
 
@@ -270,6 +271,33 @@ describe('host-tools guest commands', () => {
       await tools.cleanup()
       expect(releasedIds).toContain(2)
     } finally {
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('archives the directory a symlink points to and checks the blocklist on the target', async () => {
+    const { bridge, downloads } = makeFakeBridge()
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const res = await kernel.exec('sh', [
+        '-c',
+        'mkdir -p /tmp/data && echo inside > /tmp/data/a.txt && ln -s /tmp/data /tmp/dlink && download /tmp/dlink/',
+      ])
+      expect(res.exitCode).toBe(0)
+      expect(downloads[0]?.filename).toBe('dlink.tar.gz')
+      const tar = new TextDecoder().decode(gunzipSync(downloads[0]!.data))
+      expect(tar).toContain('data/a.txt')
+      expect(tar).toContain('inside\n')
+
+      const proc = await kernel.exec('sh', ['-c', 'ln -s /proc /tmp/plink && download /tmp/plink'])
+      expect(proc.exitCode).toBe(1)
+      expect(proc.stderr).toContain('refusing to archive system directory /proc')
+      expect(downloads).toHaveLength(1)
+    } finally {
+      await tools.cleanup()
       await kernel.stop().catch(() => {})
     }
   })

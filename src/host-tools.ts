@@ -309,7 +309,7 @@ export function createHostTools(opts: {
         '/bin/sh',
         [
           '-c',
-          'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -r "$1" ]; then echo NOPERM; elif [ -f "$1" ]; then echo FILE; elif [ -d "$1" ]; then echo DIR; else echo OTHER; fi',
+          'if [ ! -e "$1" ]; then echo MISSING; elif [ ! -r "$1" ]; then echo NOPERM; elif [ -f "$1" ]; then echo FILE; elif [ -d "$1" ]; then echo DIR; cd -- "$1" && pwd -P; else echo OTHER; fi',
           '_',
           targetPath,
         ],
@@ -320,7 +320,7 @@ export function createHostTools(opts: {
         },
       )
 
-      const kind = inspect.stdout.trim()
+      const [kind] = inspect.stdout.split('\n', 1)
       if (kind === 'MISSING') {
         await safeWrite(ctx.stderr, `download: ${rawArg}: No such file or directory\n`, ctx.signal)
         return 1
@@ -357,15 +357,17 @@ export function createHostTools(opts: {
       }
 
       if (kind === 'DIR') {
-        if (isBlockedDownloadDir(targetPath)) {
+        // The physical path: tar stores a symlink given as its top entry as the link alone.
+        const dirPath = inspect.stdout.slice('DIR\n'.length, -1) || targetPath
+        if (isBlockedDownloadDir(dirPath)) {
           await safeWrite(
             ctx.stderr,
-            `download: refusing to archive system directory ${targetPath}\n`,
+            `download: refusing to archive system directory ${dirPath}\n`,
             ctx.signal,
           )
           return 1
         }
-        const { parent, base } = parentAndBase(targetPath)
+        const { parent, base } = parentAndBase(dirPath)
         const archiveRes = await kernel.exec(
           '/bin/tar',
           ['-czf', '-', '-C', parent, '--', base],
@@ -385,7 +387,7 @@ export function createHostTools(opts: {
           )
           return 1
         }
-        const filename = `${base}.tar.gz`
+        const filename = `${parentAndBase(targetPath).base}.tar.gz`
         await opts.bridge.downloadFile(filename, archiveRes.stdout, 'application/gzip')
         await safeWrite(
           ctx.stdout,
