@@ -282,7 +282,9 @@ export const mergeManifests = (
       if (ancestor.type === 'deleted') {
         const childTs = entryTimestamp(entries[p])
         const dirTs = Math.max(childTs, ancestor.deletedAt + 1)
-        entries[prefix] = { type: 'dir', mode: 0o755, mtimeMs: dirTs, updatedAt: dirTs }
+        const lost = local.entries[prefix]?.type === 'dir' ? local.entries[prefix] : remote.entries[prefix]
+        const mode = lost?.type === 'dir' ? lost.mode : 0o755
+        entries[prefix] = { type: 'dir', mode, mtimeMs: dirTs, updatedAt: dirTs }
       } else if (ancestor.type !== 'dir') {
         const ancestorTs = entryTimestamp(ancestor)
         const childTs = entryTimestamp(entries[p])

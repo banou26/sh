@@ -313,4 +313,35 @@ describe('mergeManifests', () => {
     expect(replay.merged.entries['/sub']).toMatchObject({ type: 'dir', updatedAt: t0 + 51 })
     expect(replay.remoteDirty).toBe(false)
   })
+
+  it('keeps the mode of the directory one side still had when a newer child brings it back', () => {
+    const edited: PersistedManifest = {
+      v: 1,
+      updatedAt: 300,
+      entries: {
+        '/.ssh': { type: 'dir', mode: 0o700, mtimeMs: 100, updatedAt: 100 },
+        '/.ssh/known_hosts': {
+          type: 'file',
+          mode: 0o600,
+          size: 4,
+          mtimeMs: 300,
+          updatedAt: 300,
+          sha256: 'kh',
+          blobKey: 'sh/blobs/kh',
+        },
+      },
+    }
+    const removed: PersistedManifest = {
+      v: 1,
+      updatedAt: 200,
+      entries: {
+        '/.ssh': { type: 'deleted', deletedAt: 200 },
+        '/.ssh/known_hosts': { type: 'deleted', deletedAt: 200 },
+      },
+    }
+
+    for (const res of [mergeManifests(edited, removed, 400), mergeManifests(removed, edited, 400)]) {
+      expect(res.merged.entries['/.ssh']).toMatchObject({ type: 'dir', mode: 0o700, updatedAt: 300 })
+    }
+  })
 })
