@@ -241,15 +241,33 @@ function parentAndBase(path: string): { parent: string; base: string } {
 export function createHostTools(opts: {
   getKernel: () => KernelInstance | null
   bridge: HostToolsBridge
-  log?: (msg: string) => void
 }): HostToolsHandle {
   const fsaaMounts = new Map<string, ActiveFsaaMount>()
   const pendingMountPaths = new Set<string>()
-  let cleaningUp = false
 
   const releaseEntry = async (mountPath: string, entry: ActiveFsaaMount): Promise<void> => {
     fsaaMounts.delete(mountPath)
     await opts.bridge.releaseFsaaMount(entry.mountId).catch(() => {})
+  }
+
+  const unmountEntry = async (
+    ctx: HostCommandContext,
+    mountPath: string,
+    entry: ActiveFsaaMount,
+  ): Promise<boolean> => {
+    try {
+      await entry.mount.unmount()
+    } catch (err) {
+      await safeWrite(
+        ctx.stderr,
+        `fsaa: failed to unmount ${mountPath}: ${errorMessage(err)}\n`,
+        ctx.signal,
+      )
+      return false
+    }
+    await releaseEntry(mountPath, entry)
+    await safeWrite(ctx.stdout, `unmounted ${mountPath}\n`, ctx.signal)
+    return true
   }
 
   const pruneStaleMounts = async (): Promise<void> => {
@@ -449,16 +467,11 @@ export function createHostTools(opts: {
           await safeWrite(ctx.stdout, 'no active fsaa mounts\n', ctx.signal)
           return 0
         }
+        let ok = true
         for (const [mountPath, entry] of [...fsaaMounts.entries()]) {
-          await entry.mount.unmount().catch((err: unknown) => {
-            if (!cleaningUp) {
-              opts.log?.(`[fsaa] unmount ${mountPath}: ${errorMessage(err)}`)
-            }
-          })
-          await releaseEntry(mountPath, entry)
-          await safeWrite(ctx.stdout, `unmounted ${mountPath}\n`, ctx.signal)
+          ok = (await unmountEntry(ctx, mountPath, entry)) && ok
         }
-        return 0
+        return ok ? 0 : 1
       }
 
       let targetPath: string
@@ -474,19 +487,7 @@ export function createHostTools(opts: {
         await safeWrite(ctx.stderr, `fsaa: ${targetPath} is not mounted\n`, ctx.signal)
         return 1
       }
-      try {
-        await active.mount.unmount()
-      } catch (err) {
-        await safeWrite(
-          ctx.stderr,
-          `fsaa: failed to unmount ${targetPath}: ${errorMessage(err)}\n`,
-          ctx.signal,
-        )
-        return 1
-      }
-      await releaseEntry(targetPath, active)
-      await safeWrite(ctx.stdout, `unmounted ${targetPath}\n`, ctx.signal)
-      return 0
+      return (await unmountEntry(ctx, targetPath, active)) ? 0 : 1
     }
 
     let readOnly = false
@@ -689,17 +690,12 @@ export function createHostTools(opts: {
       help: helpCommand,
     },
     async cleanup(): Promise<void> {
-      cleaningUp = true
       pendingMountPaths.clear()
-      try {
-        for (const [mountPath, entry] of [...fsaaMounts.entries()]) {
-          if (entry.mount.mounted) {
-            await entry.mount.unmount().catch(() => {})
-          }
-          await releaseEntry(mountPath, entry)
+      for (const [mountPath, entry] of [...fsaaMounts.entries()]) {
+        if (entry.mount.mounted) {
+          await entry.mount.unmount().catch(() => {})
         }
-      } finally {
-        cleaningUp = false
+        await releaseEntry(mountPath, entry)
       }
     },
   }

@@ -101,7 +101,6 @@ const hostBridge: HostToolsBridge = {
 const hostTools = createHostTools({
   getKernel: () => vm,
   bridge: hostBridge,
-  log: (message) => post({ type: 'log', message }),
 })
 
 const writablePath = (path: string): string => {

@@ -423,4 +423,28 @@ describe('host-tools guest commands', () => {
       await kernel.stop().catch(() => {})
     }
   })
+
+  it('keeps a busy mount and fails when fsaa unmount --all cannot detach it', async () => {
+    const dir = new SimpleDir('busy')
+    dir.children.set('hello.txt', new SimpleFile('hello.txt', 'from-host\n'))
+    const { bridge, releasedIds } = makeFakeBridge({ dir })
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      expect((await kernel.exec('fsaa', ['/mnt/busy'])).exitCode).toBe(0)
+      const res = await kernel.exec('sh', [
+        '-c',
+        'cd /mnt/busy && fsaa unmount --all; echo rc=$?; cat hello.txt',
+      ])
+      expect(res.stderr).toContain('fsaa: failed to unmount /mnt/busy')
+      expect(res.stdout).toBe('rc=1\nfrom-host\n')
+      expect(releasedIds).toEqual([])
+      const status = await kernel.exec('fsaa', ['status'])
+      expect(status.stdout).toContain('/mnt/busy <-> busy (rw)')
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
 })
