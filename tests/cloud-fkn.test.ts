@@ -8,6 +8,7 @@ const cloudFs = vi.hoisted(() => ({
   },
   isNotFound: (err: unknown) => (err as { code?: string } | null)?.code === 'FKN_STORAGE_NOT_FOUND',
   readFileSealed: vi.fn(),
+  list: vi.fn(),
   promises: { writeFile: vi.fn(), unlink: vi.fn() },
 }))
 
@@ -59,5 +60,20 @@ describe('createFknCloudPort manifest', () => {
     cloudFs.promises.writeFile.mockRejectedValueOnce(conflict)
     await expect(port.writeManifest(manifest, 'stamp-1')).rejects.toBe(conflict)
     expect(cloudFs.promises.writeFile).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('createFknCloudPort blobs', () => {
+  it('lists only blob objects and removes one only over the stamp it was listed with', async () => {
+    const port = createFknCloudPort()
+    cloudFs.list.mockResolvedValueOnce([
+      { path: 'sh/meta.json', size: 2, contentType: 'application/json', updatedAt: 'stamp-1', encryption: null },
+      { path: 'sh/blobs/a', size: 1, contentType: null, updatedAt: 'stamp-2', encryption: null },
+    ])
+    const blobs = await port.listBlobs()
+    expect(blobs).toEqual([{ blobKey: 'sh/blobs/a', stamp: 'stamp-2' }])
+
+    await port.removeFile(blobs[0].blobKey, blobs[0].stamp)
+    expect(cloudFs.promises.unlink).toHaveBeenCalledWith('sh/blobs/a', { ifUpdatedAt: 'stamp-2' })
   })
 })

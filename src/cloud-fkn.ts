@@ -3,7 +3,7 @@ import { apiWithin } from '@fkn/lib/api'
 import * as cloudFs from '@fkn/lib/cloud/fs'
 
 import { parseManifestBytes, type CloudStoragePort } from './cloud-sync.ts'
-import type { PersistedManifest } from './manifest.ts'
+import { CLOUD_BLOB_PREFIX, type PersistedManifest } from './manifest.ts'
 
 const CLOUD_MANIFEST_PATH = 'sh/meta.json'
 
@@ -51,13 +51,10 @@ export const createFknCloudPort = (): CloudStoragePort => ({
   writeFile: async (blobKey: string, data: Uint8Array) => {
     await cloudFs.promises.writeFile(blobKey, data, { contentType: 'application/octet-stream' })
   },
-  removeFile: async (blobKey: string) => {
-    try {
-      await cloudFs.promises.unlink(blobKey)
-    } catch (err) {
-      if (cloudFs.isNotFound(err)) return
-      throw err
-    }
-  },
+  listBlobs: async () =>
+    (await cloudFs.list())
+      .filter((entry) => entry.path.startsWith(CLOUD_BLOB_PREFIX))
+      .map((entry) => ({ blobKey: entry.path, stamp: entry.updatedAt })),
+  removeFile: (blobKey: string, stamp: string) => cloudFs.promises.unlink(blobKey, { ifUpdatedAt: stamp }),
   unlock: () => cloudFs.unlock(),
 })

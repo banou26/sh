@@ -44,7 +44,10 @@ export interface CloudStoragePort {
   writeManifest(manifest: PersistedManifest, stamp: string | null): Promise<void>
   readFile(blobKey: string): Promise<Uint8Array | null>
   writeFile(blobKey: string, data: Uint8Array): Promise<void>
-  removeFile(blobKey: string): Promise<void>
+  /** Every blob object in the account, each with its stamp. */
+  listBlobs(): Promise<Array<{ blobKey: string; stamp: string }>>
+  /** Removes the blob only while its stamp is still `stamp`, else rejects. */
+  removeFile(blobKey: string, stamp: string): Promise<void>
   unlock(): Promise<boolean>
 }
 
@@ -420,6 +423,9 @@ export function createCloudSyncController(
             !manifestsHaveSameEntries(manifestForRemote, remoteManifest)
         }
 
+        // Blobs are listed before this pass's write and removed only after it, each only over its listed stamp: a blob
+        // that any later manifest references was uploaded after that write, which moved its stamp.
+        const blobs = shouldWriteRemote ? await port.listBlobs() : []
         if (shouldWriteRemote) {
           ensureSameAccount()
           await port.writeManifest(manifestForRemote, remoteStamp)
@@ -433,10 +439,10 @@ export function createCloudSyncController(
         for (const entry of Object.values(manifestForRemote.entries)) {
           if (entry.type === 'file') retainedBlobKeys.add(entry.blobKey)
         }
-        for (const oldKey of diff.toDeleteRemoteBlobs) {
-          if (retainedBlobKeys.has(oldKey)) continue
+        for (const { blobKey, stamp } of blobs) {
+          if (retainedBlobKeys.has(blobKey)) continue
           ensureSameAccount()
-          await port.removeFile(oldKey).catch(() => {})
+          await port.removeFile(blobKey, stamp).catch(() => {})
         }
 
         pendingAccountSwitch = false

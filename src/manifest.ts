@@ -53,8 +53,6 @@ export type MergeResult = {
   toDownloadBlobs: string[]
   /** Live file paths whose bytes must be uploaded to cloud.fs. */
   toUpload: string[]
-  /** Obsolete cloud.fs blob keys eligible for removal after upload/merge. */
-  toDeleteRemoteBlobs: string[]
   remoteDirty: boolean
 }
 
@@ -118,8 +116,10 @@ export const createOpaqueId = (): string => {
 /** Derive the content-addressed OPFS blob filename for a SHA-256 hex digest. */
 export const opfsBlobNameForHash = (sha256: string): string => validateHashSegment(sha256)
 
+export const CLOUD_BLOB_PREFIX = 'sh/blobs/'
+
 /** Generate a random opaque `@fkn/lib/cloud/fs` blob key (`sh/blobs/<id>`). */
-export const createCloudBlobKey = (): string => `sh/blobs/${createOpaqueId()}`
+export const createCloudBlobKey = (): string => `${CLOUD_BLOB_PREFIX}${createOpaqueId()}`
 
 export const entryTimestamp = (entry: PersistedEntry): number =>
   entry.type === 'deleted' ? entry.deletedAt : entry.updatedAt
@@ -317,11 +317,8 @@ export const mergeManifests = (
   const toApplyLocally: string[] = []
   const toDownloadBlobs: string[] = []
   const toUpload: string[] = []
-  const activeBlobKeys = new Set<string>()
 
   for (const [path, win] of Object.entries(entries)) {
-    if (win.type === 'file') activeBlobKeys.add(win.blobKey)
-
     const l = local.entries[path]
     const r = remote.entries[path]
 
@@ -348,13 +345,6 @@ export const mergeManifests = (
     }
   }
 
-  const toDeleteSet = new Set<string>()
-  for (const r of Object.values(remote.entries)) {
-    if (r.type === 'file' && !activeBlobKeys.has(r.blobKey)) {
-      toDeleteSet.add(r.blobKey)
-    }
-  }
-
   const maxUpdatedAt = Object.values(entries).reduce(
     (max, e) => Math.max(max, entryTimestamp(e)),
     Math.max(local.updatedAt, remote.updatedAt),
@@ -370,7 +360,6 @@ export const mergeManifests = (
     toApplyLocally,
     toDownloadBlobs,
     toUpload,
-    toDeleteRemoteBlobs: [...toDeleteSet],
     remoteDirty,
   }
 }

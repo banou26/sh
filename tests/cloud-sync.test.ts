@@ -98,8 +98,17 @@ class FakeCloudStore {
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
         this.currentFiles().set(blobKey, new Uint8Array(data))
       },
-      removeFile: async (blobKey) => {
+      listBlobs: async () => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
+        return [...this.currentFiles()]
+          .filter(([key]) => key.startsWith('sh/blobs/'))
+          .map(([blobKey, bytes]) => ({ blobKey, stamp: this.stampOf(bytes)! }))
+      },
+      removeFile: async (blobKey, stamp) => {
+        if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
+        if (this.stampOf(this.currentFiles().get(blobKey)) !== stamp) {
+          throw Object.assign(new Error('Concurrent update, retry'), { code: 'FKN_STORAGE_CONFLICT' })
+        }
         this.currentFiles().delete(blobKey)
       },
       unlock: async () => {
@@ -617,9 +626,9 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
         callOrder.push('writeManifest')
         return basePort.writeManifest(m, stamp)
       },
-      removeFile: async (blobKey) => {
+      removeFile: async (blobKey, stamp) => {
         callOrder.push(`removeFile:${blobKey}`)
-        return basePort.removeFile(blobKey)
+        return basePort.removeFile(blobKey, stamp)
       },
     }
 
@@ -658,9 +667,9 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
         orderPortCalls.push('writeManifest')
         return basePort.writeManifest(m, stamp)
       },
-      removeFile: async (k) => {
+      removeFile: async (k, stamp) => {
         orderPortCalls.push(`removeFile:${k}`)
-        return basePort.removeFile(k)
+        return basePort.removeFile(k, stamp)
       },
     }
     const ctrl3 = createCloudSyncController(orderedPort, bridgeWithHuge)
@@ -791,6 +800,89 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
       expect(devX.memFs.readText('/f.txt')).toBe('keep me')
 
       for (const ctrl of [syncX, syncY, syncZ]) ctrl.stop()
+      for (const dev of [devX, devY, devZ]) dev.engine.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('removes the blobs that interrupted passes uploaded once a later pass writes the manifest', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    const basePort = cloud.port()
+    let offline = false
+    const port: CloudStoragePort = {
+      ...basePort,
+      writeManifest: async (m, stamp) => {
+        if (offline) throw new Error('storage: api unreachable')
+        return basePort.writeManifest(m, stamp)
+      },
+    }
+    const ctrl = createCloudSyncController(port, dev.bridge)
+    await ctrl.start()
+
+    offline = true
+    for (let edit = 1; edit <= 3; edit++) {
+      dev.memFs.writeFile('/app.db', `edit ${edit}`, { mode: 0o644 })
+      await ctrl.syncNow()
+      expect(ctrl.getState().status).toBe('offline')
+    }
+    offline = false
+    dev.memFs.writeFile('/app.db', 'final', { mode: 0o644 })
+    await ctrl.syncNow()
+
+    expect(ctrl.getState().status).toBe('synced')
+    const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    const referenced = Object.values(remote.entries).flatMap((e) => (e.type === 'file' ? [e.blobKey] : []))
+    const stored = [...cloud.currentFiles().keys()].filter((key) => key.startsWith('sh/blobs/'))
+    expect(stored.sort()).toEqual(referenced.sort())
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
+  it('keeps a blob that another device uploaded again after this pass listed it for removal', async () => {
+    vi.stubGlobal('navigator', {})
+    try {
+      const cloud = new FakeCloudStore()
+      const devX = await makeDevice()
+      const devY = await makeDevice()
+      devX.memFs.writeFile('/f.txt', 'keep me', { mode: 0o644 })
+      const syncX = createCloudSyncController(cloud.port(), devX.bridge)
+      await syncX.start()
+      const syncY = createCloudSyncController(cloud.port(), devY.bridge)
+      await syncY.start()
+
+      devX.memFs.rm('/f.txt')
+      await devX.engine.flush()
+      await new Promise((r) => setTimeout(r, 5))
+      devY.memFs.setattr('/f.txt', { mode: 0o600 })
+      await devY.engine.flush()
+
+      // Y merges its newer chmod over X's delete and uploads the blob again while X is between its write and removal.
+      const basePort = cloud.port()
+      let yPass: Promise<unknown> | null = null
+      const portX: CloudStoragePort = {
+        ...basePort,
+        removeFile: async (blobKey, stamp) => {
+          yPass ??= syncY.syncNow()
+          await yPass
+          return basePort.removeFile(blobKey, stamp)
+        },
+      }
+      syncX.stop()
+      const syncX2 = createCloudSyncController(portX, devX.bridge)
+      await syncX2.start()
+      await syncX2.syncNow()
+      const devZ = await makeDevice()
+      const syncZ = createCloudSyncController(cloud.port(), devZ.bridge)
+      await syncZ.start()
+
+      expect(yPass).not.toBeNull()
+      expect(devZ.memFs.readText('/f.txt')).toBe('keep me')
+      expect(devX.memFs.readText('/f.txt')).toBe('keep me')
+
+      for (const ctrl of [syncX2, syncY, syncZ]) ctrl.stop()
       for (const dev of [devX, devY, devZ]) dev.engine.dispose()
     } finally {
       vi.unstubAllGlobals()

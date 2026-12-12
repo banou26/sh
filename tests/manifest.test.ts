@@ -230,7 +230,6 @@ describe('mergeManifests', () => {
 
     const res = mergeManifests(local, remote, 1000)
     expect(res.merged.entries['/secret']).toEqual({ type: 'deleted', deletedAt: 200 })
-    expect(res.toDeleteRemoteBlobs).toEqual(['sh/blobs/oldsec-1'])
     expect(res.merged.entries['/recreated']).toMatchObject({ type: 'file', sha256: 'fresh' })
     expect(res.toUpload).toEqual(['/recreated'])
   })
