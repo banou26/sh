@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
@@ -82,4 +83,14 @@ describe('verify-browsers', () => {
     expect(res.code).not.toBe(0)
     expect(res.stderr).toContain('--browsers runs no engine here')
   }, 30_000)
+})
+
+describe('verify-spike', () => {
+  // A live failure needs a browser, the VM and WebVPN egress with TLS broken on purpose, so this reads the script.
+  it('asserts every network probe of proof 4, HTTPS included', () => {
+    const source = readFileSync(join(ROOT, 'scripts/verify-spike.mjs'), 'utf8')
+    for (const probe of ['httpProbe', 'httpsProbe', 'apkInstall', 'sshKeyscan', 'sshHandshake']) {
+      expect(source).toMatch(new RegExp(`assert\\(\\s*${probe}\\.`))
+    }
+  })
 })

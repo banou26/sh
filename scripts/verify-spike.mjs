@@ -252,6 +252,7 @@ try {
     const res = await window.__shSpike.exec('sh', ['-c', 'wget -qO- https://example.com | head -n 5'])
     return { ...res, ms: Math.round(performance.now() - t0) }
   })
+  assert(httpsProbe.exitCode === 0 && httpsProbe.stdout.includes('Example Domain'), `HTTPS wget failed: ${JSON.stringify(httpsProbe)}`)
   console.error('[spike] httpsProbe:', JSON.stringify({ exitCode: httpsProbe.exitCode, ms: httpsProbe.ms }))
 
   console.error('[spike] running proof 4: ssh-keyscan github.com')
