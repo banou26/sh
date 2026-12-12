@@ -35,11 +35,7 @@ export interface RecordedDownload {
   data: Uint8Array
 }
 
-interface DroppedEntryItem {
-  kind: 'file' | 'dir'
-  relPath: string
-  file?: File
-}
+type DroppedEntryItem = { kind: 'dir'; relPath: string } | { kind: 'file'; relPath: string; file: File }
 
 type DirectoryPickerFn = (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FsaaDirectoryHandle>
 
@@ -228,29 +224,39 @@ async function uploadDroppedItems(items: DroppedEntryItem[]): Promise<void> {
   showToast(`Uploading ${fileCount || totalOps} item(s) to ${MOUNT_ROOT}/...`, { persistMs: 0 })
   try {
     await readyPromise
-    let uploadedFiles = 0
-    for (const item of items) {
-      const target = joinMemPath('/', item.relPath)
-      if (item.kind === 'dir') {
-        await callRpc<boolean>({ method: 'fs:mkdir', path: target })
-        continue
-      }
-      if (!item.file) continue
-      const bytes = new Uint8Array(await item.file.arrayBuffer())
-      await callRpc<boolean>({ method: 'fs:write', path: target, data: bytes }, [bytes.buffer])
-      uploadedFiles++
-      if (fileCount > 1) {
-        showToast(`Uploading ${uploadedFiles}/${fileCount} to ${MOUNT_ROOT}/...`, { persistMs: 0 })
-      }
-    }
-    const label =
-      items.length === 1
-        ? `${MOUNT_ROOT}/${items[0]!.relPath}`
-        : `${uploadedFiles} file(s) to ${MOUNT_ROOT}/`
-    showToast(`Uploaded ${label}`)
   } catch (err) {
     showToast(`Upload failed: ${err instanceof Error ? err.message : String(err)}`, { error: true })
+    return
   }
+  const skipped: string[] = []
+  let uploadedFiles = 0
+  for (const item of items) {
+    if (skipped.some((path) => item.relPath.startsWith(`${path}/`))) continue
+    const target = joinMemPath('/', item.relPath)
+    try {
+      if (item.kind === 'dir') {
+        await callRpc<boolean>({ method: 'fs:mkdir', path: target })
+      } else {
+        const bytes = new Uint8Array(await item.file.arrayBuffer())
+        await callRpc<boolean>({ method: 'fs:write', path: target, data: bytes }, [bytes.buffer])
+        uploadedFiles++
+        if (fileCount > 1) {
+          showToast(`Uploading ${uploadedFiles}/${fileCount} to ${MOUNT_ROOT}/...`, { persistMs: 0 })
+        }
+      }
+    } catch {
+      skipped.push(item.relPath)
+    }
+  }
+  if (skipped.length > 0) {
+    showToast(`Uploaded ${uploadedFiles} file(s), skipped ${skipped.join(', ')}`, { error: true })
+    return
+  }
+  const label =
+    items.length === 1
+      ? `${MOUNT_ROOT}/${items[0]!.relPath}`
+      : `${uploadedFiles} file(s) to ${MOUNT_ROOT}/`
+  showToast(`Uploaded ${label}`)
 }
 
 function showUnsupportedMessage(problems: string[]): void {
