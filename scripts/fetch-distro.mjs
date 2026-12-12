@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url'
 // Pinned here because the release's own distros.json cannot vouch for the image: its assets can be replaced.
 const ALPINE = {
   unkernel: '0.3.0-261211-8c60aa6',
-  size: 4_046_848,
   sha256: '562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc',
 }
 
@@ -55,7 +54,7 @@ async function fetchUrlBuffer(url, ghReleaseName) {
   }
 }
 
-async function ensureVerifiedAsset({ url, fileName, expectedSha256, expectedSize, label, ghReleaseName }) {
+async function ensureVerifiedAsset({ url, fileName, expectedSha256, label, ghReleaseName }) {
   const destPath = resolve(outDir, fileName)
   if (existsSync(destPath)) {
     const existingHash = await sha256File(destPath)
@@ -69,8 +68,8 @@ async function ensureVerifiedAsset({ url, fileName, expectedSha256, expectedSize
   const buf = await fetchUrlBuffer(url, ghReleaseName)
 
   const actualHash = createHash('sha256').update(buf).digest('hex')
-  if (buf.length !== expectedSize || actualHash !== expectedSha256) {
-    throw new Error(`${fileName} does not match its pin: got ${buf.length} bytes with sha256 ${actualHash}`)
+  if (actualHash !== expectedSha256) {
+    throw new Error(`${fileName} does not match its pin: got sha256 ${actualHash}`)
   }
   const tmpPath = `${destPath}.tmp`
   await writeFile(tmpPath, buf)
@@ -82,7 +81,6 @@ await ensureVerifiedAsset({
   url: `${releaseBase}/alpine.erofs`,
   fileName: 'alpine.erofs',
   expectedSha256: ALPINE.sha256,
-  expectedSize: ALPINE.size,
-  label: `alpine.erofs (${ALPINE.size} bytes) from ${tag}`,
+  label: `alpine.erofs from ${tag}`,
   ghReleaseName: 'alpine.erofs',
 })

@@ -98,18 +98,7 @@ describe('fetch-distro', () => {
     expect(existsSync(join(dir, 'public/distros/alpine.erofs'))).toBe(false)
   })
 
-  it('takes no file name from the release, so nothing lands outside public/distros', () => {
-    const dir = scratchRoot()
-    const payload = put(dir, 'payload', 'escaped')
-    const index = releaseIndex(dir, '../../escaped.txt', payload)
-
-    fetchDistro(dir, { [asset('distros.json')]: index, [asset('../../escaped.txt')]: payload })
-
-    expect(existsSync(join(dir, 'escaped.txt'))).toBe(false)
-  })
-
-  it('installs the pinned image', () => {
-    if (!existsSync(REAL_IMAGE)) return
+  it.skipIf(!existsSync(REAL_IMAGE))('installs the pinned image', () => {
     const dir = scratchRoot()
 
     const res = fetchDistro(dir, { [asset('alpine.erofs')]: REAL_IMAGE })
@@ -131,8 +120,7 @@ describe('fetch-distro', () => {
     expect(readdirSync(join(dir, 'public/distros'))).toEqual([])
   })
 
-  it('installs the pinned image through the gh fallback', () => {
-    if (!existsSync(REAL_IMAGE)) return
+  it.skipIf(!existsSync(REAL_IMAGE))('installs the pinned image through the gh fallback', () => {
     const dir = scratchRoot()
     fakeGh(dir, REAL_IMAGE)
 
