@@ -498,7 +498,7 @@ export function createHostTools(opts: {
     let readOnly = false
     let force = false
     let rawPath: string | null = null
-    const rawArgs = first === 'mount' && ctx.args.length >= 2 ? ctx.args.slice(1) : ctx.args
+    const rawArgs = first === 'mount' ? ctx.args.slice(1) : ctx.args
     for (const arg of rawArgs) {
       if (arg === '-h' || arg === '--help') {
         await safeWrite(ctx.stdout, TOPIC_HELP.fsaa, ctx.signal)

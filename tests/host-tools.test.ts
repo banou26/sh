@@ -515,4 +515,29 @@ describe('host-tools guest commands', () => {
       await kernel.stop().catch(() => {})
     }
   })
+
+  it('prints usage for a bare fsaa mount', async () => {
+    let pickCalls = 0
+    const { bridge: baseBridge } = makeFakeBridge()
+    const bridge: HostToolsBridge = {
+      ...baseBridge,
+      async pickFsaaDirectory(mountPath, readOnly) {
+        pickCalls++
+        return baseBridge.pickFsaaDirectory(mountPath, readOnly)
+      },
+    }
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const res = await kernel.exec('sh', ['-c', 'cd /tmp && fsaa mount'])
+      expect(res.exitCode).toBe(1)
+      expect(res.stderr).toContain('Usage: fsaa [mount] <guest-path>')
+      expect(pickCalls).toBe(0)
+      expect((await kernel.exec('test', ['-e', '/tmp/mount'])).exitCode).not.toBe(0)
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
 })
