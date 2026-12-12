@@ -294,6 +294,53 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     dev.engine.dispose()
   })
 
+  it('raises the unlock card again after a dismissal only on an account change or unlock()', async () => {
+    const cloud = new FakeCloudStore()
+    cloud.locked = true
+    const dev = await makeDevice()
+    const basePort = cloud.port()
+    let cards = 0
+    let dismissFirstCard!: () => void
+    const firstCardDismissed = new Promise<void>((resolve) => {
+      dismissFirstCard = resolve
+    })
+    const port: CloudStoragePort = {
+      ...basePort,
+      readManifest: async () => {
+        if (!cloud.locked) return basePort.readManifest()
+        cards++
+        if (cards === 1) await firstCardDismissed
+        throw Object.assign(new Error('storage locked: connect the app again to open encrypted data'), {
+          code: 'FKN_E2E_LOCKED',
+        })
+      },
+    }
+    const ctrl = createCloudSyncController(port, dev.bridge)
+    const started = ctrl.start()
+    await vi.waitFor(() => expect(cards).toBe(1))
+    ctrl.notifyLocalPersisted()
+    dismissFirstCard()
+    await started
+    expect(ctrl.getState().status).toBe('locked')
+
+    ctrl.notifyLocalPersisted()
+    await new Promise((r) => setTimeout(r, 900))
+    await ctrl.syncNow()
+    expect(cards).toBe(1)
+
+    for (const cb of cloud.changeListeners) cb({ switched: false })
+    await vi.waitFor(() => expect(cards).toBe(2))
+    await ctrl.syncNow()
+    expect(cards).toBe(2)
+
+    cloud.locked = false
+    await ctrl.unlock()
+    expect(ctrl.getState().status).toBe('synced')
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
   it('transitions cleanly between offline and local states', async () => {
     const cloud = new FakeCloudStore()
     cloud.offline = true

@@ -205,6 +205,8 @@ export function createCloudSyncController(
   let dirty = false
   let syncing = false
   let driftRetryPending = false
+  // A dismissed unlock card is an answer: only an account change, login() or unlock() raises it again.
+  let lockDeclined = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let unsubscribeAccount: (() => void) | null = null
@@ -463,6 +465,7 @@ export function createCloudSyncController(
           continue
         }
         if (isLockedError(err)) {
+          lockDeclined = true
           clearPollTimer()
           setState({ status: 'locked', error: null })
           return state
@@ -496,7 +499,7 @@ export function createCloudSyncController(
   }
 
   const syncNow = (): Promise<SyncState> => {
-    if (stopped) return Promise.resolve(state)
+    if (stopped || lockDeclined) return Promise.resolve(state)
     if (inFlightSync) {
       dirty = true
       return inFlightSync
@@ -509,7 +512,7 @@ export function createCloudSyncController(
         do {
           dirty = false
           await withSyncLock(runSyncPass)
-        } while (dirty && !stopped)
+        } while (dirty && !stopped && !lockDeclined)
         return state
       } finally {
         driftRetryPending = false
@@ -557,6 +560,7 @@ export function createCloudSyncController(
       // Do not block startup on broker reachability; subscribe in background.
       void port
         .onAccountChange((change) => {
+          lockDeclined = false
           if (change.switched) {
             accountEpoch++
             pendingAccountSwitch = true
@@ -594,6 +598,7 @@ export function createCloudSyncController(
     async login(): Promise<void> {
       const ok = await port.login().catch(() => false)
       if (!ok) return
+      lockDeclined = false
       accountEpoch++
       pendingAccountSwitch = true
       setState({ authState: 'signed-in' })
@@ -610,6 +615,7 @@ export function createCloudSyncController(
     async unlock(): Promise<void> {
       const ok = await port.unlock().catch(() => false)
       if (!ok) return
+      lockDeclined = false
       await syncNow()
     },
   }
