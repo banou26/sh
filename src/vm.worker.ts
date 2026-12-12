@@ -31,6 +31,9 @@ let vm: KernelInstance | null = null
 let netStack: FknNetStack | null = null
 let pty: Pty | null = null
 let ptyWriteChain: Promise<void> = Promise.resolve()
+// What the page sends before the PTY exists, applied once it does.
+let ptySize = { cols: 80, rows: 24 }
+const typeahead: Array<string | Uint8Array> = []
 let nextHostReqId = 1
 
 interface PendingHostReq {
@@ -107,6 +110,22 @@ const writablePath = (path: string): string => {
   return normalized
 }
 
+const writePty = (data: string | Uint8Array): void => {
+  const target = pty
+  if (!target) {
+    typeahead.push(data)
+    return
+  }
+  ptyWriteChain = ptyWriteChain
+    .then(() => target.write(data))
+    .catch((err: unknown) => {
+      post({
+        type: 'log',
+        message: `pty write failed: ${err instanceof Error ? err.message : String(err)}`,
+      })
+    })
+}
+
 const listDir = (dirPath: string): FsEntryInfo[] => {
   const base = normalizePath(dirPath)
   const names = memFs.list(base)
@@ -133,7 +152,7 @@ const listDir = (dirPath: string): FsEntryInfo[] => {
   return entries
 }
 
-async function bootVm(cols: number, rows: number): Promise<void> {
+async function bootVm(): Promise<void> {
   ptyWriteChain = Promise.resolve()
   const support = await checkSupport()
   if (!support.ok) {
@@ -163,7 +182,7 @@ async function bootVm(cols: number, rows: number): Promise<void> {
       },
       commands: hostTools.commands,
       memoryMiB: 512,
-      consoleSize: { cols, rows },
+      consoleSize: ptySize,
       log,
       onProgress: (p) => {
         post({ type: 'boot:progress', stage: p.stage })
@@ -183,8 +202,10 @@ async function bootVm(cols: number, rows: number): Promise<void> {
   const bootstrapAssets = await bootstrapPromise
   await initGuestEnvironment(kernel, bootstrapAssets, log)
 
-  const shell = await kernel.spawn(undefined, undefined, { cols, rows })
+  const shell = await kernel.spawn(undefined, undefined, ptySize)
   pty = shell
+  if (shell.cols !== ptySize.cols || shell.rows !== ptySize.rows) shell.resize(ptySize.cols, ptySize.rows)
+  for (const data of typeahead.splice(0)) writePty(data)
   const spawnedMs = Math.round(performance.now() - bootStart)
   const stats = kernel.stats()
 
@@ -330,7 +351,8 @@ self.addEventListener('message', (event: MessageEvent<MainToWorker>) => {
   const msg = event.data
   if (!msg || typeof msg !== 'object') return
   if (msg.type === 'boot') {
-    void bootVm(msg.cols, msg.rows).catch((err: unknown) => {
+    ptySize = { cols: msg.cols, rows: msg.rows }
+    void bootVm().catch((err: unknown) => {
       post({
         type: 'boot:error',
         message: err instanceof Error ? err.message : String(err),
@@ -339,24 +361,12 @@ self.addEventListener('message', (event: MessageEvent<MainToWorker>) => {
     return
   }
   if (msg.type === 'pty:input') {
-    const target = pty
-    if (target) {
-      const data = msg.data
-      ptyWriteChain = ptyWriteChain
-        .then(() => target.write(data))
-        .catch((err: unknown) => {
-          post({
-            type: 'log',
-            message: `pty write failed: ${err instanceof Error ? err.message : String(err)}`,
-          })
-        })
-    }
+    writePty(msg.data)
     return
   }
   if (msg.type === 'pty:resize') {
-    if (pty) {
-      pty.resize(msg.cols, msg.rows)
-    }
+    ptySize = { cols: msg.cols, rows: msg.rows }
+    pty?.resize(msg.cols, msg.rows)
     return
   }
   if (msg.type === 'net:account-changed') {

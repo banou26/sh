@@ -76,4 +76,43 @@ describe('vm worker', () => {
     const list = await worker.rpc({ method: 'fs:list', path: '/' })
     expect((list.result as Array<{ name: string }>).map((e) => e.name)).toEqual(['f'.repeat(255)])
   })
+
+  it('applies the last resize and the keystrokes sent while the shell spawns', async () => {
+    let releaseSpawn!: () => void
+    const spawned = new Promise<void>((resolve) => {
+      releaseSpawn = resolve
+    })
+    const pty = {
+      cols: 0,
+      rows: 0,
+      writes: [] as Array<string | Uint8Array>,
+      output: new ReadableStream<Uint8Array>(),
+      ended: new Promise(() => {}),
+      write: async (data: string | Uint8Array) => {
+        pty.writes.push(data)
+      },
+      resize: (cols: number, rows: number) => {
+        pty.cols = cols
+        pty.rows = rows
+      },
+    }
+    const spawn = vi.fn(async (_cmd: unknown, _args: unknown, size: { cols: number; rows: number }) => {
+      pty.resize(size.cols, size.rows)
+      await spawned
+      return pty
+    })
+    h.kernel = { spawn, stats: () => ({ cpus: 1 }), memoryMiB: 512 }
+    const worker = await loadWorker()
+
+    worker.send({ type: 'pty:input', data: 'early ' })
+    worker.send({ type: 'boot', cols: 80, rows: 24 })
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce())
+    worker.send({ type: 'pty:resize', cols: 160, rows: 48 })
+    worker.send({ type: 'pty:input', data: 'ls\r' })
+    releaseSpawn()
+
+    await vi.waitFor(() => expect(worker.posted.some((m) => m.type === 'boot:ready')).toBe(true))
+    expect([pty.cols, pty.rows]).toEqual([160, 48])
+    await vi.waitFor(() => expect(pty.writes).toEqual(['early ', 'ls\r']))
+  })
 })
