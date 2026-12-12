@@ -262,7 +262,11 @@ export const mergeManifests = (
     const l = local.entries[path]
     const r = remote.entries[path]
     if (l && r) entries[path] = { ...pickWinner(l, r) }
-    else if (l) entries[path] = { ...l }
+    // A fresh browser's untouched seed stays out of a workspace that already exists: its absence there can be a
+    // delete whose tombstone has expired.
+    else if (l?.type === 'file' && l.updatedAt === DEFAULT_SEED_TIMESTAMP && remote.workspaceId !== undefined) {
+      entries[path] = { type: 'deleted', deletedAt: DEFAULT_SEED_TIMESTAMP }
+    } else if (l) entries[path] = { ...l }
     else if (r) entries[path] = { ...r }
   }
 

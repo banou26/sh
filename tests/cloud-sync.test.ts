@@ -806,6 +806,60 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     }
   })
 
+  it('keeps a fresh browser from bringing the seed file back into an existing workspace', async () => {
+    const cloud = new FakeCloudStore()
+    const notes = new TextEncoder().encode('notes')
+    cloud.currentFiles().set(
+      'sh/meta.json',
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          updatedAt: 500,
+          workspaceId: 'ws-old',
+          entries: {
+            '/notes.txt': {
+              type: 'file',
+              mode: 0o644,
+              size: notes.byteLength,
+              mtimeMs: 500,
+              updatedAt: 500,
+              sha256: await sha256Hex(notes),
+              blobKey: 'sh/blobs/notes',
+            },
+          },
+        } satisfies PersistedManifest),
+      ),
+    )
+    cloud.currentFiles().set('sh/blobs/notes', notes)
+    const dev = await makeDevice()
+    expect(dev.memFs.exists('/hello.txt')).toBe(true)
+    let writes = 0
+    const basePort = cloud.port()
+    const ctrl = createCloudSyncController(
+      {
+        ...basePort,
+        writeManifest: async (m, stamp) => {
+          writes++
+          return basePort.writeManifest(m, stamp)
+        },
+      },
+      dev.bridge,
+    )
+    await ctrl.start()
+    for (let pass = 0; pass < 3; pass++) await ctrl.syncNow()
+    const writesBeforeLastPass = writes
+    await ctrl.syncNow()
+
+    expect(dev.memFs.exists('/hello.txt')).toBe(false)
+    expect(dev.memFs.readText('/notes.txt')).toBe('notes')
+    const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    expect(remote.entries['/hello.txt']?.type).not.toBe('file')
+    expect(writes).toBe(writesBeforeLastPass)
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
   it('reports a remote file whose blob is missing', async () => {
     const cloud = new FakeCloudStore()
     const bytes = new TextEncoder().encode('lost')
