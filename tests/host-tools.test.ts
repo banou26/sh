@@ -179,6 +179,12 @@ describe('host-tools helpers', () => {
     }
     expect(() => formatHelpText('nonexistent')).toThrow(/Available topics/)
   })
+
+  it('reports Object.prototype names as unknown help topics', () => {
+    for (const topic of ['constructor', '__proto__', 'Constructor']) {
+      expect(() => formatHelpText(topic)).toThrow(/Unknown help topic/)
+    }
+  })
 })
 
 describe('host-tools guest commands', () => {

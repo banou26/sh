@@ -198,7 +198,7 @@ How to upload:
 export function formatHelpText(topic?: string): string {
   if (!topic) return HELP_OVERVIEW
   const normalized = topic.trim().toLowerCase()
-  if (normalized in TOPIC_HELP) {
+  if (Object.hasOwn(TOPIC_HELP, normalized)) {
     return TOPIC_HELP[normalized as HelpTopic]
   }
   throw new Error(
