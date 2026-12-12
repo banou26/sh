@@ -449,6 +449,12 @@ async function handleFsaaPick(mountPath: string, readOnly: boolean): Promise<{ m
 let syncStarted = false
 let sessionGen = 0
 
+function failBoot(message: string): void {
+  shellExited = true
+  term.write(`\r\n[sh] error: ${message}; press Enter to restart\r\n`)
+  readyReject(new Error(message))
+}
+
 async function startSession(): Promise<void> {
   const myGen = ++sessionGen
   dismissActionPrompt()
@@ -491,8 +497,9 @@ async function startSession(): Promise<void> {
   w.addEventListener('error', (ev) => {
     if (worker !== w || sessionGen !== myGen) return
     const message = ev.message || 'Worker failed to load'
-    term.write(`\r\n[sh] error: ${message}\r\n`)
-    readyReject(new Error(message))
+    // After boot:ready the shell outlives an uncaught error in the worker, so no restart then.
+    if (lastTimings) term.write(`\r\n[sh] error: ${message}\r\n`)
+    else failBoot(message)
   })
 
   w.addEventListener('message', (event: MessageEvent<WorkerToMain>) => {
@@ -524,8 +531,7 @@ async function startSession(): Promise<void> {
         }
         break
       case 'boot:error':
-        term.write(`\r\n[sh] error: ${msg.message}\r\n`)
-        readyReject(new Error(msg.message))
+        failBoot(msg.message)
         break
       case 'pty:output':
         ptyTranscript += decoder.decode(msg.data, { stream: true })

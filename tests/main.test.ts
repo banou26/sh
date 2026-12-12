@@ -175,12 +175,13 @@ async function loadMain() {
     visibilityState: 'visible',
     addEventListener: () => {},
   })
-  vi.stubGlobal('window', {
+  const win = {
     addEventListener: (type: string, fn: (ev: unknown) => void) => {
       ;(windowListeners[type] ??= []).push(fn)
     },
     removeEventListener: () => {},
-  })
+  } as unknown as Window
+  vi.stubGlobal('window', win)
 
   await import('../src/main.ts')
   const term = h.terminals[0]!
@@ -190,6 +191,7 @@ async function loadMain() {
   await waitForBoot(worker())
 
   return {
+    spike: win.__shSpike,
     term,
     toast: el('toast'),
     terminalEl: el('terminal'),
@@ -299,5 +301,34 @@ describe('drag and drop upload', () => {
     expect(app.toast.classes.has('is-error')).toBe(true)
     expect(read).not.toHaveBeenCalled()
     expect(calls).toEqual([])
+  })
+})
+
+describe('session restart', () => {
+  it('restarts on Enter after a boot failure, but not after an error in a booted worker', async () => {
+    const app = await loadMain()
+    const first = app.worker()
+    app.spike.waitForReady().catch(() => {})
+    first.emit({ type: 'boot:error', message: 'distro: HTTP 503' })
+    expect(app.term.written.join('')).toContain('[sh] error: distro: HTTP 503; press Enter to restart')
+
+    app.term.type('\r')
+    expect(first.posted.some((msg) => msg.type === 'pty:input')).toBe(false)
+    expect(h.workers).toHaveLength(2)
+    const second = app.worker()
+    await app.waitForBoot(second)
+
+    app.spike.waitForReady().catch(() => {})
+    second.fail('Worker failed to load')
+    app.term.type('\r')
+    expect(h.workers).toHaveLength(3)
+    const third = app.worker()
+    await app.waitForBoot(third)
+
+    app.ready(third)
+    third.fail('uncaught in a running worker')
+    app.term.type('\r')
+    expect(third.posted.at(-1)).toEqual({ type: 'pty:input', data: '\r' })
+    expect(h.workers).toHaveLength(3)
   })
 })
