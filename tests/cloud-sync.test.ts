@@ -1,5 +1,5 @@
 import { MemoryFs } from 'unkernel/web'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   createCloudSyncController,
@@ -660,5 +660,69 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     ctrl3.stop()
     dev.engine.dispose()
     bigLocal.engine.dispose()
+  })
+
+  it('keeps and uploads the local files again when the account data is deleted', async () => {
+    const cloud = new FakeCloudStore()
+    const dev = await makeDevice()
+    dev.memFs.writeFile('/keep.txt', 'keep', { mode: 0o644 })
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+    await ctrl.start()
+    expect(dev.engine.getManifestSnapshot().workspaceId).toBeDefined()
+
+    cloud.currentFiles().clear()
+    await ctrl.syncNow()
+
+    expect(ctrl.getState().status).toBe('synced')
+    expect(dev.memFs.readText('/keep.txt')).toBe('keep')
+    const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    const entry = remote.entries['/keep.txt']
+    if (entry?.type !== 'file') throw new Error('expected /keep.txt in the cloud')
+    expect(cloud.currentFiles().has(entry.blobKey)).toBe(true)
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
+  it('merges two first syncs that raced on an empty account instead of wiping one device', async () => {
+    // Two devices share no Web Lock.
+    vi.stubGlobal('navigator', {})
+    try {
+      const cloud = new FakeCloudStore()
+      const devX = await makeDevice()
+      const devY = await makeDevice()
+      devX.memFs.writeFile('/x.txt', 'from x', { mode: 0o644 })
+      devY.memFs.writeFile('/y.txt', 'from y', { mode: 0o644 })
+      const syncY = createCloudSyncController(cloud.port(), devY.bridge)
+      const basePort = cloud.port()
+      let yFirstSync: Promise<void> | null = null
+      const portX: CloudStoragePort = {
+        ...basePort,
+        writeFile: async (blobKey, data) => {
+          yFirstSync ??= syncY.start()
+          await yFirstSync
+          return basePort.writeFile(blobKey, data)
+        },
+      }
+      const syncX = createCloudSyncController(portX, devX.bridge)
+
+      await syncX.start()
+      await syncY.syncNow()
+      await syncX.syncNow()
+
+      expect(syncY.getState().status).toBe('synced')
+      expect(devY.memFs.readText('/y.txt')).toBe('from y')
+      expect(devX.memFs.readText('/y.txt')).toBe('from y')
+      expect(devX.memFs.readText('/x.txt')).toBe('from x')
+      const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+      expect(Object.keys(remote.entries).sort()).toEqual(['/hello.txt', '/x.txt', '/y.txt'])
+
+      syncX.stop()
+      syncY.stop()
+      devX.engine.dispose()
+      devY.engine.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
