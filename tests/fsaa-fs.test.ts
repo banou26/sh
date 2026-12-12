@@ -18,6 +18,7 @@ class MemoryFakeFile implements FsaaFileHandle {
   #parent: MemoryFakeDir
   enableMove: boolean
   failSaves = false
+  saveGate: Promise<void> = Promise.resolve()
 
   constructor(
     name: string,
@@ -45,6 +46,7 @@ class MemoryFakeFile implements FsaaFileHandle {
         chunks.push(bytes)
       },
       close: async () => {
+        await this.saveGate
         if (this.failSaves) throw new DOMException('Quota exceeded', 'QuotaExceededError')
         const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
         const next = new Uint8Array(total)
@@ -352,6 +354,41 @@ describe('fsaa-fs', () => {
       expect(hostText(root, 'f.txt')).toBe('new\n')
     } finally {
       await vm.stop().catch(() => {})
+    }
+  })
+
+  it('keeps the buffer while a save runs, even when a reader closes', async () => {
+    const append = { read: true, write: true, truncate: false, append: true }
+    const enc = (s: string) => new TextEncoder().encode(s)
+    for (const failSave of [false, true]) {
+      const root = new MemoryFakeDir('slow')
+      const host = new MemoryFakeFile('f', root, 'old\n')
+      root.children.set('f', host)
+      const fs = createFsaaHandleFs(root)
+      let release!: () => void
+      host.saveGate = new Promise((resolve) => (release = resolve))
+      host.failSaves = failSave
+
+      const w1 = await fs.open('/f', append)
+      await w1.write!(0, enc('A\n'))
+      const reader = await fs.open('/f', { read: true, write: false, truncate: false, append: false })
+      const saving = Promise.resolve(w1.close?.()).catch(() => {})
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await reader.close?.()
+      const w2 = await fs.open('/f', append)
+      expect(new TextDecoder().decode(await w2.read(0, 100))).toBe('old\nA\n')
+      release()
+      await saving
+
+      if (failSave) {
+        await expect(Promise.resolve().then(() => w2.write!(0, enc('B\n')))).rejects.toMatchObject({
+          code: 'ENOSPC',
+        })
+        host.failSaves = false
+      }
+      await w2.write!(0, enc('B\n'))
+      await w2.close?.()
+      expect(hostText(root, 'f')).toBe('old\nA\nB\n')
     }
   })
 

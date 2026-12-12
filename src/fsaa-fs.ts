@@ -414,7 +414,7 @@ export function createFsaaHandleFs(
       node.data ? fileAttr(node.path, node.data.length, node.mtimeMs) : hostFileAttr(handle, node.path),
     close(): void {
       node.refs--
-      settle(node)
+      if (!node.data && node.refs === 0 && nodes.get(node.path) === node) nodes.delete(node.path)
     },
   })
 
