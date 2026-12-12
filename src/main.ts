@@ -27,6 +27,8 @@ import type {
 } from './protocol.ts'
 
 const MOUNT_ROOT = '/home/user/files'
+// A dropped file stays in worker memory, and persisting it makes two more full copies for a while.
+const MAX_DROP_MIB = 128
 
 export interface RecordedDownload {
   filename: string
@@ -224,6 +226,11 @@ async function uploadDroppedItems({ items, skipped }: DroppedEntries): Promise<v
   const fileCount = items.filter((item) => item.kind === 'file').length
   const totalOps = items.length
   if (totalOps === 0 && skipped.length === 0) return
+  const dropBytes = items.reduce((sum, item) => sum + (item.kind === 'file' ? item.file.size : 0), 0)
+  if (dropBytes > MAX_DROP_MIB * 1024 * 1024) {
+    showToast(`Upload failed: drop is over ${MAX_DROP_MIB} MiB`, { error: true })
+    return
+  }
 
   showToast(`Uploading ${fileCount || totalOps} item(s) to ${MOUNT_ROOT}/...`, { persistMs: 0 })
   try {

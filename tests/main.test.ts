@@ -282,4 +282,22 @@ describe('drag and drop upload', () => {
     expect(fs.readText('/proj/a.txt')).toBe('a.txt')
     expect(fs.exists('/locked')).toBe(false)
   })
+
+  it('refuses a drop over 128 MiB in total without reading any file', async () => {
+    const calls = serveWorkspace(new MemoryFs())
+    const app = await loadMain()
+    app.ready()
+
+    const read = vi.fn(async () => new ArrayBuffer(8))
+    const big = (name: string): FakeFileEntry => ({
+      ...fileEntry(name),
+      file: (ok) => ok({ name, size: 70 * 1024 * 1024, arrayBuffer: read } as unknown as File),
+    })
+    app.dropEntries([fileEntry('small.txt'), big('a.iso'), big('b.iso')])
+
+    await vi.waitFor(() => expect(app.toast.textContent).toBe('Upload failed: drop is over 128 MiB'))
+    expect(app.toast.classes.has('is-error')).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+    expect(calls).toEqual([])
+  })
 })
