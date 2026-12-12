@@ -93,6 +93,7 @@ jobs:
       contents: read
     outputs:
       held: ${{ steps.publish.outputs.held }}
+      published: ${{ steps.publish.outputs.published }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,7 +153,12 @@ jobs:
           npm publish --ignore-scripts --access public 2>&1 | tee "$RUNNER_TEMP/publish.log"
           CODE=${PIPESTATUS[0]}
           set -e
-          if [ "$CODE" != "0" ] && grep -qF "Cannot publish over previously staged version \"$VERSION\"" "$RUNNER_TEMP/publish.log"; then
+          # A re-run of this job after npm took the version is refused before upload: confirm and tag it all the same.
+          if [ "$CODE" = "0" ] || grep -qF "You cannot publish over the previously published versions: $VERSION." "$RUNNER_TEMP/publish.log"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qF "Cannot publish over previously staged version \"$VERSION\"" "$RUNNER_TEMP/publish.log"; then
             echo "::notice::npm already holds @banou/sh $VERSION as staged from an earlier run; skipping confirm wait"
             echo "held=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -197,7 +203,8 @@ jobs:
 
   tag:
     needs: [check, publish]
-    if: needs.publish.outputs.held != 'true'
+    # always(): once npm took the version, a confirm step failing after it must not leave it untagged.
+    if: always() && needs.publish.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
