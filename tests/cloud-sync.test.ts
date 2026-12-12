@@ -10,6 +10,7 @@ import {
   parseManifestBytes,
   type CloudState,
   type CloudStoragePort,
+  type CloudSyncController,
   type LocalFsBridge,
 } from '../src/cloud-sync.ts'
 import { MAX_CLOUD_OBJECT_BYTES, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
@@ -339,6 +340,57 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
 
     ctrl.stop()
     dev.engine.dispose()
+  })
+
+  it('waits for the debounce, not the end of the pass, before syncing again for local changes', async () => {
+    const cloud = new FakeCloudStore()
+    const memFs = new MemoryFs()
+    let ctrl: CloudSyncController | null = null
+    const engine = createWorkspaceEngine(memFs, new MemoryBlobStore(), {
+      onPersisted: () => ctrl?.notifyLocalPersisted(),
+    })
+    await engine.hydrate()
+    let flushes = 0
+    let writeDuringPass = false
+    const bridge: LocalFsBridge = {
+      flush: () => {
+        flushes++
+        // A guest still writing: each pass's own flush persists a newer build.log.
+        if (flushes <= 15) memFs.writeFile('/build.log', 'line\n'.repeat(flushes))
+        return engine.flush()
+      },
+      readFile: async (path) => memFs.readFile(path),
+      applyRemote: (merged, files) => engine.applyRemote(merged, files),
+      replaceRemote: (manifest, files) => engine.replaceRemote(manifest, files),
+    }
+    const basePort = cloud.port()
+    const port: CloudStoragePort = {
+      ...basePort,
+      readManifest: async () => {
+        if (writeDuringPass) {
+          writeDuringPass = false
+          memFs.writeFile('/late.txt', 'late')
+          await engine.persistNow()
+        }
+        return basePort.readManifest()
+      },
+    }
+    ctrl = createCloudSyncController(port, bridge)
+    await ctrl.start()
+    expect(flushes).toBe(1)
+
+    writeDuringPass = true
+    await ctrl.syncNow()
+    expect(flushes).toBe(2)
+    await vi.waitFor(() => expect(flushes).toBe(3), { timeout: 2000 })
+    await vi.waitFor(() => expect(ctrl?.getState().status).toBe('synced'))
+    const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
+    expect(remote.entries['/late.txt']?.type).toBe('file')
+    await new Promise((r) => setTimeout(r, 900))
+    expect(flushes).toBe(3)
+
+    ctrl.stop()
+    engine.dispose()
   })
 
   it('transitions cleanly between offline and local states', async () => {

@@ -204,6 +204,7 @@ export function createCloudSyncController(
   let pendingAccountSwitch = false
   let dirty = false
   let syncing = false
+  let flushing = false
   let driftRetryPending = false
   // A dismissed unlock card is an answer: only an account change, login() or unlock() raises it again.
   let lockDeclined = false
@@ -311,7 +312,10 @@ export function createCloudSyncController(
 
       try {
         ensureSameAccount()
-        const { manifest: localManifest } = await local.flush()
+        flushing = true
+        const { manifest: localManifest } = await local.flush().finally(() => {
+          flushing = false
+        })
         ensureSameAccount()
         const { manifest: remote, stamp: remoteStamp } = await port.readManifest()
 
@@ -531,7 +535,6 @@ export function createCloudSyncController(
 
   const scheduleSync = (): void => {
     if (stopped) return
-    dirty = true
     if (debounceTimer !== null) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
       debounceTimer = null
@@ -588,11 +591,8 @@ export function createCloudSyncController(
       unsubscribeAccount = null
     },
     notifyLocalPersisted(): void {
-      if (syncing) {
-        dirty = true
-        return
-      }
-      scheduleSync()
+      // The worker announces a flush's own persist before answering it, so that change is already in the pass.
+      if (!flushing) scheduleSync()
     },
     syncNow,
     async login(): Promise<void> {
