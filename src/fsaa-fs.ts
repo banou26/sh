@@ -160,21 +160,35 @@ async function isDirectoryEmpty(dir: FsaaDirectoryHandle): Promise<boolean> {
   return true
 }
 
-function resizeBuffer(buf: Uint8Array, nextSize: number): Uint8Array<ArrayBuffer> {
-  if (!Number.isFinite(nextSize) || nextSize < 0) {
-    throw new FsError('EINVAL', `Invalid size: ${String(nextSize)}`)
+// The page holds a whole open file in memory and copies it once to save it.
+const MAX_FILE_BYTES = 512 * 1024 * 1024
+
+function checkSize(size: number): number {
+  if (!Number.isFinite(size) || size < 0) {
+    throw new FsError('EINVAL', `Invalid size: ${String(size)}`)
   }
-  const len = Math.floor(nextSize)
+  if (size > MAX_FILE_BYTES) {
+    throw new FsError('EFBIG', `File too large: ${size} bytes`)
+  }
+  return Math.floor(size)
+}
+
+function resizeBuffer(buf: Uint8Array, nextSize: number): Uint8Array<ArrayBuffer> {
+  const len = checkSize(nextSize)
   const out = new Uint8Array(len)
   out.set(buf.subarray(0, Math.min(buf.length, len)))
   return out
 }
 
-async function writeWholeFile(handle: FsaaFileHandle, bytes: Uint8Array, path: string): Promise<void> {
+async function writeWholeFile(
+  handle: FsaaFileHandle,
+  bytes: Uint8Array<ArrayBuffer>,
+  path: string,
+): Promise<void> {
   let writable: FsaaWritable | undefined
   try {
     writable = await handle.createWritable()
-    await writable.write(bytes.slice())
+    await writable.write(bytes)
     await writable.close()
   } catch (err) {
     await writable?.abort?.().catch(() => {})
@@ -474,6 +488,7 @@ export function createFsaaHandleFs(
           node.dirty = true
         } else if (!node.data) {
           const file = await child.getFile()
+          checkSize(file.size)
           const bytes = new Uint8Array(await file.arrayBuffer())
           if (!node.data) {
             node.data = bytes
@@ -631,8 +646,9 @@ export function createFsaaHandleFs(
       if (!target) throw new FsError('ENOENT', `No such file or directory: ${normalized}`)
       if (target.kind === 'directory') throw new FsError('EISDIR', `Is a directory: ${normalized}`)
       try {
-        const current = new Uint8Array(await (await target.getFile()).arrayBuffer())
-        const resized = resizeBuffer(current, attr.size)
+        const size = checkSize(attr.size)
+        const current = new Uint8Array(await (await target.getFile()).slice(0, size).arrayBuffer())
+        const resized = resizeBuffer(current, size)
         await writeWholeFile(target, resized, normalized)
       } catch (err) {
         throw toFsError(err, normalized)

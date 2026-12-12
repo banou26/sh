@@ -354,4 +354,29 @@ describe('fsaa-fs', () => {
       await vm.stop().catch(() => {})
     }
   })
+
+  it('refuses file sizes the page cannot hold', async () => {
+    const root = new MemoryFakeDir('big')
+    const huge = Object.assign(new MemoryFakeFile('huge.log', root), {
+      getFile: async () =>
+        ({ size: 2 ** 33, lastModified: 0, arrayBuffer: () => Promise.reject(new Error('loaded')) }) as unknown as File,
+    })
+    root.children.set('huge.log', huge)
+    const fs = createFsaaHandleFs(root)
+
+    await expect(
+      fs.open('/huge.log', { read: true, write: true, truncate: false, append: true }),
+    ).rejects.toMatchObject({ code: 'EFBIG' })
+
+    const disk = await fs.create!('/disk.img', 0o644)
+    await expect(Promise.resolve().then(() => disk.setattr!({ size: 2 ** 33 }))).rejects.toMatchObject({
+      code: 'EFBIG',
+    })
+    await expect(Promise.resolve().then(() => disk.write!(2 ** 30, new Uint8Array(1)))).rejects.toMatchObject({
+      code: 'EFBIG',
+    })
+    await disk.close?.()
+    await expect(fs.setattr!('/disk.img', { size: 2 ** 33 })).rejects.toMatchObject({ code: 'EFBIG' })
+    expect(hostText(root, 'disk.img')).toBe('')
+  })
 })
