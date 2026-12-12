@@ -215,6 +215,14 @@ async function copyEntryInto(
   }
 }
 
+function moveKeys<T>(map: Map<string, T>, from: string, to: string): void {
+  for (const [key, value] of [...map]) {
+    if (key !== from && !key.startsWith(`${from}/`)) continue
+    map.delete(key)
+    map.set(to + key.slice(from.length), value)
+  }
+}
+
 function readRange(data: Uint8Array, offset: number, length: number, path: string): Uint8Array {
   if (offset < 0 || length < 0) {
     throw new FsError('EINVAL', `Invalid read range on ${path}`)
@@ -249,18 +257,20 @@ export function createFsaaHandleFs(
   const dirMode = readOnly ? 0o555 : 0o755
   const fileMode = readOnly ? 0o444 : 0o644
   const nodes = new Map<string, OpenNode>()
+  // FSA handles cannot store POSIX modes, so chmod lasts for this mount only.
+  const modes = new Map<string, number>()
 
-  const dirAttr = (): FsAttr => ({
+  const dirAttr = (path: string): FsAttr => ({
     type: 'dir',
-    mode: dirMode,
+    mode: modes.get(path) ?? dirMode,
     uid: FS_DEFAULT_OWNER,
     gid: FS_DEFAULT_OWNER,
     version: 0,
   })
 
-  const fileAttr = (size: number, mtimeMs: number): FsAttr => ({
+  const fileAttr = (path: string, size: number, mtimeMs: number): FsAttr => ({
     type: 'file',
-    mode: fileMode,
+    mode: modes.get(path) ?? fileMode,
     uid: FS_DEFAULT_OWNER,
     gid: FS_DEFAULT_OWNER,
     size,
@@ -271,7 +281,7 @@ export function createFsaaHandleFs(
   const hostFileAttr = async (handle: FsaaFileHandle, path: string): Promise<FsAttr> => {
     try {
       const file = await handle.getFile()
-      return fileAttr(file.size, file.lastModified)
+      return fileAttr(path, file.size, file.lastModified)
     } catch (err) {
       throw toFsError(err, path)
     }
@@ -369,8 +379,9 @@ export function createFsaaHandleFs(
       node.dirty = true
       return chunk.length
     },
-    getattr: () => fileAttr(node.data!.length, node.mtimeMs),
+    getattr: () => fileAttr(node.path, node.data!.length, node.mtimeMs),
     setattr(attr: FsSetAttr): void {
+      if (attr.mode !== undefined) modes.set(node.path, attr.mode)
       if (attr.size !== undefined) {
         truncateNode(node, attr.size)
       } else if (attr.mtimeMs !== undefined) {
@@ -400,7 +411,7 @@ export function createFsaaHandleFs(
       }
     },
     getattr: () =>
-      node.data ? fileAttr(node.data.length, node.mtimeMs) : hostFileAttr(handle, node.path),
+      node.data ? fileAttr(node.path, node.data.length, node.mtimeMs) : hostFileAttr(handle, node.path),
     close(): void {
       node.refs--
       settle(node)
@@ -408,6 +419,7 @@ export function createFsaaHandleFs(
   })
 
   const forget = (path: string): void => {
+    modes.delete(path)
     const node = nodes.get(path)
     if (!node) return
     node.removed = true
@@ -416,24 +428,21 @@ export function createFsaaHandleFs(
 
   const moved = (from: string, to: string): void => {
     forget(to)
-    for (const [key, node] of [...nodes]) {
-      if (key !== from && !key.startsWith(`${from}/`)) continue
-      nodes.delete(key)
-      node.path = to + key.slice(from.length)
-      nodes.set(node.path, node)
-    }
+    moveKeys(modes, from, to)
+    moveKeys(nodes, from, to)
+    for (const [path, node] of nodes) node.path = path
   }
 
   return {
     async getattr(path: string): Promise<FsAttr> {
       const { normalized, parts } = normalizePosixSegments(path)
-      if (parts.length === 0) return dirAttr()
+      if (parts.length === 0) return dirAttr(normalized)
       const node = nodes.get(normalized)
-      if (node?.data) return fileAttr(node.data.length, node.mtimeMs)
+      if (node?.data) return fileAttr(normalized, node.data.length, node.mtimeMs)
       const parent = await resolveDirParts(root, parts.slice(0, -1))
       const child = await findChild(parent, parts[parts.length - 1]!, normalized)
       if (!child) throw new FsError('ENOENT', `No such file or directory: ${normalized}`)
-      if (child.kind === 'directory') return dirAttr()
+      if (child.kind === 'directory') return dirAttr(normalized)
       return hostFileAttr(child, normalized)
     },
 
@@ -636,8 +645,9 @@ export function createFsaaHandleFs(
 
     async setattr(path: string, attr: FsSetAttr): Promise<void> {
       const { normalized, parts } = normalizePosixSegments(path)
-      if (attr.size === undefined) return
       if (readOnly) throw new FsError('EROFS', `Read-only mount: ${normalized}`)
+      if (attr.mode !== undefined) modes.set(normalized, attr.mode)
+      if (attr.size === undefined) return
       if (parts.length === 0) throw new FsError('EISDIR', normalized)
       const node = nodes.get(normalized)
       if (node?.data) return truncateNode(node, attr.size)

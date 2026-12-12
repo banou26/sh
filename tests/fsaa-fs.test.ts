@@ -379,4 +379,30 @@ describe('fsaa-fs', () => {
     await expect(fs.setattr!('/disk.img', { size: 2 ** 33 })).rejects.toMatchObject({ code: 'EFBIG' })
     expect(hostText(root, 'disk.img')).toBe('')
   })
+
+  it('keeps chmod for the mount so a script in the host folder runs', async () => {
+    const root = new MemoryFakeDir('scripts')
+    root.children.set('s.sh', new MemoryFakeFile('s.sh', root, '#!/bin/sh\necho ran\n'))
+    const vm = await bootWithMount(root)
+    try {
+      const res = await vm.exec('sh', [
+        '-c',
+        [
+          'cd /mnt/h',
+          'chmod +x s.sh',
+          './s.sh',
+          'mkdir d',
+          'mv s.sh d/t.sh',
+          'mv d e',
+          'e/t.sh',
+          'chmod 600 e/t.sh',
+          'stat -c %a e/t.sh',
+        ].join(' && '),
+      ])
+      expect(res.stderr).toBe('')
+      expect(res.stdout).toBe('ran\nran\n600\n')
+    } finally {
+      await vm.stop().catch(() => {})
+    }
+  })
 })
