@@ -541,4 +541,63 @@ describe('createWorkspaceEngine invariants', () => {
 
     engine.dispose()
   })
+
+  it('skips a file the guest removes while an earlier file is hashed, and still saves the rest', async () => {
+    const store = new MockBlobStore()
+    const memFs = new MemoryFs()
+    const engine = createWorkspaceEngine(memFs, store)
+    await engine.hydrate()
+    memFs.writeFile('/a.txt', 'aaaa', { mode: 0o644 })
+    memFs.setattr('/a.txt', { mtimeMs: 12345 })
+    await engine.flush()
+
+    memFs.writeFile('/a.txt', 'bbbb', { mode: 0o644 })
+    memFs.setattr('/a.txt', { mtimeMs: 12345 })
+    memFs.writeFile('/tmp.lock', 'lock', { mode: 0o644 })
+    const readFile = memFs.readFile.bind(memFs)
+    memFs.readFile = (path) => {
+      // A guest unlink over 9p lands while the persist awaits this file's hash.
+      if (path === '/a.txt') queueMicrotask(() => memFs.rm('/tmp.lock'))
+      return readFile(path)
+    }
+    const flushed = await engine.flush()
+    engine.dispose()
+
+    expect(flushed.manifest.entries['/a.txt']).toMatchObject({
+      sha256: await sha256Hex(new TextEncoder().encode('bbbb')),
+    })
+    const reloaded = new MemoryFs()
+    const next = createWorkspaceEngine(reloaded, store)
+    await next.hydrate()
+    expect(reloaded.readText('/a.txt')).toBe('bbbb')
+    next.dispose()
+  })
+
+  it('records new content on the next persist after a persist fails midway', async () => {
+    const store = new MockBlobStore()
+    const memFs = new MemoryFs()
+    const engine = createWorkspaceEngine(memFs, store)
+    await engine.hydrate()
+    memFs.writeFile('/a.txt', 'aaaa', { mode: 0o644 })
+    memFs.setattr('/a.txt', { mtimeMs: 12345 })
+    await engine.flush()
+
+    // Same size, mode and mtime as the saved entry: only the content changed.
+    memFs.writeFile('/a.txt', 'bbbb', { mode: 0o644 })
+    memFs.setattr('/a.txt', { mtimeMs: 12345 })
+    memFs.writeFile('/z.txt', 'zzzz', { mode: 0o644 })
+    const readFile = memFs.readFile.bind(memFs)
+    memFs.readFile = (path) => {
+      if (path === '/z.txt') throw new Error('read failed')
+      return readFile(path)
+    }
+    await expect(engine.flush()).rejects.toThrow('read failed')
+    memFs.readFile = readFile
+
+    const flushed = await engine.flush()
+    expect(flushed.manifest.entries['/a.txt']).toMatchObject({
+      sha256: await sha256Hex(new TextEncoder().encode('bbbb')),
+    })
+    engine.dispose()
+  })
 })

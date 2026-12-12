@@ -30,8 +30,9 @@ type LiveNode =
   | { type: 'dir'; mode: number; mtimeMs: number }
   | { type: 'symlink'; mode: number; mtimeMs: number; target: string }
 
-const stampForNode = (node: { ino: number | bigint; version: number }): string =>
-  `${node.ino}:${node.version}`
+// The hash is part of the stamp, so a stamp left by a persist that never committed cannot vouch for the old entry.
+const stampForNode = (node: { ino: number | bigint; version: number }, sha256: string): string =>
+  `${node.ino}:${node.version}:${sha256}`
 
 const manifestsEquivalent = (a: PersistedManifest, b: PersistedManifest): boolean => {
   if (a.workspaceId !== b.workspaceId) return false
@@ -291,7 +292,7 @@ export function createWorkspaceEngine(
         if (updatedSt) {
           memFsStampByPath.set(
             path,
-            stampForNode({ ino: updatedSt.ino ?? -1, version: updatedSt.version ?? 0 }),
+            stampForNode({ ino: updatedSt.ino ?? -1, version: updatedSt.version ?? 0 }, f.sha256),
           )
         }
         workingEntries[path] = { ...f }
@@ -368,10 +369,9 @@ export function createWorkspaceEngine(
     for (const [path, node] of live) {
       const prev = currentManifest.entries[path]
       if (node.type === 'file') {
-        const currentStamp = stampForNode(node)
         if (
           prev?.type === 'file' &&
-          memFsStampByPath.get(path) === currentStamp &&
+          memFsStampByPath.get(path) === stampForNode(node, prev.sha256) &&
           prev.mode === node.mode &&
           prev.size === node.size &&
           prev.mtimeMs === node.mtimeMs
@@ -380,6 +380,12 @@ export function createWorkspaceEngine(
           continue
         }
 
+        // The guest runs during each hash, so a later path of the snapshot can be gone or retyped by now: its change
+        // event schedules the next persist.
+        if (memFs.stat(path)?.type !== 'file') {
+          if (prev) tabEntries[path] = prev
+          continue
+        }
         const bytes = memFs.readFile(path)
         const hash = await sha256Hex(bytes)
         if (prev?.type === 'file' && prev.sha256 === hash) {
@@ -412,7 +418,7 @@ export function createWorkspaceEngine(
           }
           localChanged = true
         }
-        memFsStampByPath.set(path, currentStamp)
+        memFsStampByPath.set(path, stampForNode(node, hash))
       } else if (node.type === 'dir') {
         if (prev?.type === 'dir' && prev.mode === node.mode && prev.mtimeMs === node.mtimeMs) {
           tabEntries[path] = prev
@@ -582,7 +588,7 @@ export function createWorkspaceEngine(
             if (seedSt) {
               memFsStampByPath.set(
                 DEFAULT_SEED_FILE,
-                stampForNode({ ino: seedSt.ino ?? -1, version: seedSt.version ?? 0 }),
+                stampForNode({ ino: seedSt.ino ?? -1, version: seedSt.version ?? 0 }, hash),
               )
             }
           } finally {
