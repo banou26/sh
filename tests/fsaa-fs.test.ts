@@ -392,6 +392,19 @@ describe('fsaa-fs', () => {
     }
   })
 
+  it('saves a closed writer while another writer stays open', async () => {
+    const root = new MemoryFakeDir('held')
+    root.children.set('notes', new MemoryFakeFile('notes', root))
+    const fs = createFsaaHandleFs(root)
+    const append = { read: true, write: true, truncate: false, append: true }
+    const held = await fs.open('/notes', append)
+    const echo = await fs.open('/notes', append)
+    await echo.write!(0, new TextEncoder().encode('x\n'))
+    await echo.close?.()
+    expect(hostText(root, 'notes')).toBe('x\n')
+    await held.close?.()
+  })
+
   it('truncates by path through the buffer of an open writer', async () => {
     const root = new MemoryFakeDir('trunc')
     root.children.set('t.txt', new MemoryFakeFile('t.txt', root, '0123456789\n'))

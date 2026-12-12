@@ -233,9 +233,10 @@ function readRange(data: Uint8Array, offset: number, length: number, path: strin
 
 /**
  * The state every open of one path shares. Writers share `data`, which
- * readers and path getattr/setattr also see, and the last writer's close
- * saves it to the host. 9p drops close errors, so a failed save keeps the
- * data dirty and the next write, fsync or close returns the error.
+ * readers and path getattr/setattr also see, and each writer's close saves
+ * it to the host. 9p drops close errors, so a failed save keeps the data
+ * dirty, the next write or fsync returns the error, and the next close saves
+ * again.
  */
 interface OpenNode {
   path: string
@@ -345,7 +346,6 @@ export function createFsaaHandleFs(
     node.refs--
     node.writers--
     try {
-      if (node.writers > 0) return takeError(node)
       await save(node).catch((err: FsError) => {
         node.error = err
         throw err
