@@ -43,33 +43,10 @@ interface PendingHostReq {
 
 const pendingHostReqs = new Map<number, PendingHostReq>()
 
-const callHost = <T>(
-  build: (reqId: number) => WorkerToMain,
-  transfer: Transferable[] = [],
-  signal?: AbortSignal,
-): Promise<T> => {
-  if (signal?.aborted) {
-    return Promise.reject(new Error('Aborted'))
-  }
+const callHost = <T>(build: (reqId: number) => WorkerToMain, transfer: Transferable[] = []): Promise<T> => {
   const reqId = nextHostReqId++
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      pendingHostReqs.delete(reqId)
-      reject(new Error('Aborted'))
-    }
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true })
-    }
-    pendingHostReqs.set(reqId, {
-      resolve: (val) => {
-        signal?.removeEventListener('abort', onAbort)
-        resolve(val as T)
-      },
-      reject: (err) => {
-        signal?.removeEventListener('abort', onAbort)
-        reject(err)
-      },
-    })
+    pendingHostReqs.set(reqId, { resolve: (val) => resolve(val as T), reject })
     post(build(reqId), transfer)
   })
 }
@@ -82,12 +59,13 @@ const hostBridge: HostToolsBridge = {
       [copy.buffer],
     )
   },
-  pickFsaaDirectory: (mountPath, readOnly, signal) =>
-    callHost<{ mountId: number; folderName: string }>(
-      (reqId) => ({ type: 'host:fsaa-pick', reqId, mountPath, readOnly }),
-      [],
-      signal,
-    ),
+  pickFsaaDirectory: (mountPath, readOnly) =>
+    callHost<{ mountId: number; folderName: string }>((reqId) => ({
+      type: 'host:fsaa-pick',
+      reqId,
+      mountPath,
+      readOnly,
+    })),
   cancelFsaaPick: async (mountPath) => {
     post({ type: 'host:fsaa-cancel', mountPath })
   },

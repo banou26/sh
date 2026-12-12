@@ -396,10 +396,10 @@ describe('host-tools guest commands', () => {
     let pickCalls = 0
     const bridge: HostToolsBridge = {
       ...baseBridge,
-      async pickFsaaDirectory(mountPath, readOnly, signal) {
+      async pickFsaaDirectory(mountPath, readOnly) {
         pickCalls++
         await pickGate
-        return baseBridge.pickFsaaDirectory(mountPath, readOnly, signal)
+        return baseBridge.pickFsaaDirectory(mountPath, readOnly)
       },
     }
 
@@ -442,6 +442,74 @@ describe('host-tools guest commands', () => {
       expect(releasedIds).toEqual([])
       const status = await kernel.exec('fsaa', ['status'])
       expect(status.stdout).toContain('/mnt/busy <-> busy (rw)')
+    } finally {
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('releases the picked folder when fsaa is killed while the picker is open', async () => {
+    const { bridge: baseBridge, releasedIds } = makeFakeBridge()
+    let pickNow!: () => void
+    const userPicks = new Promise<void>((resolve) => {
+      pickNow = resolve
+    })
+    let pickCalls = 0
+    let cancels = 0
+    const bridge: HostToolsBridge = {
+      ...baseBridge,
+      async pickFsaaDirectory(mountPath, readOnly) {
+        pickCalls++
+        await userPicks
+        return baseBridge.pickFsaaDirectory(mountPath, readOnly)
+      },
+      async cancelFsaaPick() {
+        cancels++
+      },
+    }
+    let kernel: KernelInstance | null = null
+    const tools = createHostTools({ getKernel: () => kernel, bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      await kernel.exec('mkdir', ['-p', '/mnt/late'])
+      const killer = new AbortController()
+      const run = kernel.exec('fsaa', ['/mnt/late'], { signal: killer.signal }).catch(() => null)
+      await vi.waitFor(() => expect(pickCalls).toBe(1))
+      killer.abort()
+      await run
+      await vi.waitFor(() => expect(cancels).toBe(1))
+      pickNow()
+      await vi.waitFor(() => expect(releasedIds).toEqual([1]))
+      expect(kernel.mounts.get('/mnt/late')?.mounted).toBeFalsy()
+    } finally {
+      pickNow()
+      await tools.cleanup()
+      await kernel.stop().catch(() => {})
+    }
+  })
+
+  it('releases the picked folder when fsaa is killed while it creates the mount point', async () => {
+    const { bridge, releasedIds } = makeFakeBridge()
+    let kernel: KernelInstance | null = null
+    const killedMkdir = (): KernelInstance =>
+      new Proxy(kernel!, {
+        get(target, prop) {
+          if (prop === 'exec') {
+            return (file: string, ...rest: unknown[]) =>
+              file === '/bin/mkdir'
+                ? Promise.reject(new Error('exec() was aborted'))
+                : (target.exec as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+          }
+          const value: unknown = Reflect.get(target, prop)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    const tools = createHostTools({ getKernel: () => (kernel ? killedMkdir() : null), bridge })
+    kernel = await createKernel({ commands: tools.commands })
+    try {
+      const res = await kernel.exec('fsaa', ['/mnt/new-point'])
+      expect(res.exitCode).not.toBe(0)
+      expect(releasedIds).toEqual([1])
     } finally {
       await tools.cleanup()
       await kernel.stop().catch(() => {})

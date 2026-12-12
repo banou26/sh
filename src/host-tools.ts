@@ -31,11 +31,7 @@ export type HelpTopic = (typeof HELP_TOPICS)[number]
 
 export interface HostToolsBridge {
   downloadFile(filename: string, data: Uint8Array, mimeType: string): Promise<void>
-  pickFsaaDirectory(
-    mountPath: string,
-    readOnly: boolean,
-    signal?: AbortSignal,
-  ): Promise<{ mountId: number; folderName: string }>
+  pickFsaaDirectory(mountPath: string, readOnly: boolean): Promise<{ mountId: number; folderName: string }>
   cancelFsaaPick(mountPath: string): Promise<void>
   releaseFsaaMount(mountId: number): Promise<void>
   fsaaRpc(mountId: number, op: FsaaRpcOp, transfer?: Transferable[]): Promise<unknown>
@@ -228,6 +224,15 @@ async function safeWrite(
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new Error('Aborted'))
+    if (signal.aborted) onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }
 
 function parentAndBase(path: string): { parent: string; base: string } {
@@ -570,6 +575,7 @@ export function createHostTools(opts: {
       return 1
     }
 
+    let mountId: number | undefined
     pendingMountPaths.add(resolvedPath)
     try {
       const inspect = await kernel.exec(
@@ -601,16 +607,19 @@ export function createHostTools(opts: {
         return 1
       }
 
+      const pick = opts.bridge.pickFsaaDirectory(resolvedPath, readOnly)
       let picked: { mountId: number; folderName: string }
       try {
-        picked = await opts.bridge.pickFsaaDirectory(resolvedPath, readOnly, ctx.signal)
+        picked = await untilAborted(pick, ctx.signal)
       } catch (err) {
         if (ctx.signal.aborted) {
+          void pick.then((late) => opts.bridge.releaseFsaaMount(late.mountId), () => {})
           await opts.bridge.cancelFsaaPick(resolvedPath).catch(() => {})
         }
         await safeWrite(ctx.stderr, `fsaa: ${errorMessage(err)}\n`, ctx.signal)
         return 1
       }
+      mountId = picked.mountId
 
       let createdDir = false
       if (state === 'MISSING') {
@@ -620,7 +629,6 @@ export function createHostTools(opts: {
           signal: ctx.signal,
         })
         if (mk.exitCode !== 0) {
-          await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
           await safeWrite(
             ctx.stderr,
             `fsaa: failed to create ${resolvedPath}: ${mk.stderr.trim() || `exit ${String(mk.exitCode)}`}\n`,
@@ -651,7 +659,6 @@ export function createHostTools(opts: {
         )
         return 0
       } catch (err) {
-        await opts.bridge.releaseFsaaMount(picked.mountId).catch(() => {})
         if (createdDir) {
           await kernel.exec('/bin/rmdir', ['--', resolvedPath], { user: ctx.uid }).catch(() => {})
         }
@@ -664,6 +671,9 @@ export function createHostTools(opts: {
       }
     } finally {
       pendingMountPaths.delete(resolvedPath)
+      if (mountId !== undefined && fsaaMounts.get(resolvedPath)?.mountId !== mountId) {
+        await opts.bridge.releaseFsaaMount(mountId).catch(() => {})
+      }
     }
   }
 
