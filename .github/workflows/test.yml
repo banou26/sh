@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Fetch the Alpine image for the real-kernel tests
+        run: npm run fetch-distro
+
       - name: Typecheck
         run: npm run typecheck
 

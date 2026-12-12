@@ -3,6 +3,5 @@ dist/
 build/
 fkn.json
 public/distros/*.erofs
-public/distros/*.apk
 public/distros/distros.json
 .DS_Store

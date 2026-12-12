@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { createKernel } from 'unkernel/node'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
@@ -95,4 +97,26 @@ describe('guest-init', () => {
     ).resolves.toBeUndefined()
     expect(timeoutLog).toHaveBeenCalledWith('[init] guest init failed: ABORTED')
   })
+
+  // The apk ships from the repo because Alpine's CDN drops old revisions: r31 went 404 by 2026-12-13, and the
+  // build had fetched it as optional, so a deploy would have lost setuid su/passwd/traceroute without failing.
+  // It must also match the image's busybox revision (r32 refuses to install over r31's busybox).
+  it('installs the shipped busybox-suid apk in the real Alpine image so setuid applets work for uid 1000', async () => {
+    const alpinePath = 'public/distros/alpine.erofs'
+    if (!existsSync(alpinePath)) return
+
+    const apk = new Uint8Array(readFileSync('public/distros/busybox-suid.apk'))
+    const kernel = await createKernel({ distro: alpinePath })
+    try {
+      const log = vi.fn()
+      await initGuestEnvironment(kernel, { busyboxSuidApk: apk }, log, 30_000)
+      expect(log).not.toHaveBeenCalled()
+
+      const suid = await kernel.exec('sh', ['-c', 'test -u /bin/bbsuid && readlink /bin/su'], { user: 'user' })
+      expect(suid.exitCode).toBe(0)
+      expect(suid.stdout.trim()).toBe('/bin/bbsuid')
+    } finally {
+      await kernel.stop().catch(() => {})
+    }
+  }, 60_000)
 })
