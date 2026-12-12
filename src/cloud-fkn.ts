@@ -19,17 +19,25 @@ export const createFknCloudPort = (): CloudStoragePort => ({
   onAccountChange: (cb) => account.onChange(cb),
   readManifest: async () => {
     try {
-      const { data } = await cloudFs.readFileSealed(CLOUD_MANIFEST_PATH)
-      return parseManifestBytes(data)
+      const { data, updatedAt } = await cloudFs.readFileSealed(CLOUD_MANIFEST_PATH)
+      return { manifest: parseManifestBytes(data), stamp: updatedAt }
     } catch (err) {
-      if (cloudFs.isNotFound(err)) return null
+      if (cloudFs.isNotFound(err)) return { manifest: null, stamp: null }
       throw err
     }
   },
-  writeManifest: async (manifest: PersistedManifest) => {
-    await cloudFs.promises.writeFile(CLOUD_MANIFEST_PATH, JSON.stringify(manifest), {
-      contentType: 'application/json',
-    })
+  writeManifest: async (manifest: PersistedManifest, stamp: string | null) => {
+    const data = JSON.stringify(manifest)
+    try {
+      await cloudFs.promises.writeFile(CLOUD_MANIFEST_PATH, data, {
+        contentType: 'application/json',
+        ifUpdatedAt: stamp,
+      })
+    } catch (err) {
+      // An fkn.app older than conditional writes sends nothing, and its reads answer no stamp.
+      if (!(err instanceof cloudFs.StorageConditionUnsupportedError)) throw err
+      await cloudFs.promises.writeFile(CLOUD_MANIFEST_PATH, data, { contentType: 'application/json' })
+    }
   },
   readFile: async (blobKey: string) => {
     try {

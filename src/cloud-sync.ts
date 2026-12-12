@@ -27,14 +27,21 @@ export interface CloudAccountInfo {
 
 export type CloudState = 'connected' | 'disconnected' | 'unknown'
 
+export interface RemoteManifest {
+  manifest: PersistedManifest | null
+  /** The version read, to hand back to `writeManifest` as is: null when there was no manifest. */
+  stamp: string | null
+}
+
 export interface CloudStoragePort {
   cloudAvailability(): Promise<CloudState>
   accountInfo(): Promise<CloudAccountInfo | null>
   login(): Promise<boolean>
   logout(): Promise<void>
   onAccountChange(cb: (change: { switched: boolean }) => void): Promise<() => void>
-  readManifest(): Promise<PersistedManifest | null>
-  writeManifest(manifest: PersistedManifest): Promise<void>
+  readManifest(): Promise<RemoteManifest>
+  /** Lands only over the version `stamp` names (null: only while there is none), else rejects with a conflict. */
+  writeManifest(manifest: PersistedManifest, stamp: string | null): Promise<void>
   readFile(blobKey: string): Promise<Uint8Array | null>
   writeFile(blobKey: string, data: Uint8Array): Promise<void>
   removeFile(blobKey: string): Promise<void>
@@ -63,6 +70,7 @@ export interface CloudSyncController {
 const SYNC_DEBOUNCE_MS = 800
 const POLL_INTERVAL_MS = 60_000
 const SYNC_LOCK_NAME = 'sh-cloud-sync'
+const MANIFEST_CONFLICT_RETRIES = 5
 
 const fieldString = (err: unknown, key: 'code' | 'name' | 'message'): string => {
   const value = (err as Record<string, unknown> | null)?.[key]
@@ -87,6 +95,9 @@ export const isAccountChangedError = (err: unknown): boolean => {
     message === 'storage: the signed-in account changed'
   )
 }
+
+export const isConflictError = (err: unknown): boolean =>
+  fieldString(err, 'code') === 'FKN_STORAGE_CONFLICT' || fieldString(err, 'message') === 'Concurrent update, retry'
 
 export const isNotConnectedError = (err: unknown): boolean => {
   const code = fieldString(err, 'code')
@@ -264,7 +275,8 @@ export function createCloudSyncController(
   }
 
   const runSyncPass = async (): Promise<SyncState> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let conflicts = 0
+    for (let attempt = 0; attempt < 2; ) {
       const startEpoch = accountEpoch
       const ensureSameAccount = (): void => {
         if (accountEpoch !== startEpoch) {
@@ -298,7 +310,7 @@ export function createCloudSyncController(
         ensureSameAccount()
         const { manifest: localManifest } = await local.flush()
         ensureSameAccount()
-        const remote = await port.readManifest()
+        const { manifest: remote, stamp: remoteStamp } = await port.readManifest()
 
         if (shouldReplaceWorkspace(localManifest, remote, pendingAccountSwitch)) {
           const targetManifest: PersistedManifest = remote
@@ -310,7 +322,7 @@ export function createCloudSyncController(
           }
           if (remoteMissingWorkspaceId) {
             ensureSameAccount()
-            await port.writeManifest(targetManifest)
+            await port.writeManifest(targetManifest, remoteStamp)
           }
           const { downloaded, corruptedPaths } = await downloadVerifiedFiles(
             targetManifest,
@@ -410,7 +422,7 @@ export function createCloudSyncController(
 
         if (shouldWriteRemote) {
           ensureSameAccount()
-          await port.writeManifest(manifestForRemote)
+          await port.writeManifest(manifestForRemote, remoteStamp)
         }
 
         if (preWriteLocalWorkspaceId !== workspaceId || localManifest.workspaceId !== workspaceId) {
@@ -436,8 +448,14 @@ export function createCloudSyncController(
         return state
       } catch (err) {
         if (isAccountChangedError(err)) {
+          attempt++
           pendingAccountSwitch = true
           await refreshAccountName()
+          continue
+        }
+        if (isConflictError(err) && conflicts < MANIFEST_CONFLICT_RETRIES) {
+          conflicts++
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * 100 * 2 ** conflicts))
           continue
         }
         if (isLockedError(err)) {

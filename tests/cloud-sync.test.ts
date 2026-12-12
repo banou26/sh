@@ -23,6 +23,19 @@ class FakeCloudStore {
   offline = false
   filesByAccount = new Map<string, Map<string, Uint8Array>>()
   changeListeners = new Set<(change: { switched: boolean }) => void>()
+  #stamps = new WeakMap<Uint8Array, string>()
+  #nextStamp = 0
+
+  // Every stored object is a fresh array, so its identity stands for the version the account would stamp.
+  stampOf(bytes: Uint8Array | undefined): string | null {
+    if (!bytes) return null
+    let stamp = this.#stamps.get(bytes)
+    if (!stamp) {
+      stamp = `stamp-${++this.#nextStamp}`
+      this.#stamps.set(bytes, stamp)
+    }
+    return stamp
+  }
 
   currentFiles(): Map<string, Uint8Array> {
     const key = this.accountName ?? '__none__'
@@ -64,11 +77,14 @@ class FakeCloudStore {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
         const bytes = this.currentFiles().get('sh/meta.json')
-        return bytes ? parseManifestBytes(bytes) : null
+        return { manifest: bytes ? parseManifestBytes(bytes) : null, stamp: this.stampOf(bytes) }
       },
-      writeManifest: async (manifest) => {
+      writeManifest: async (manifest, stamp) => {
         if (this.offline) throw Object.assign(new Error('storage: api unreachable'), { name: 'BrokerUnreachableError' })
         if (this.locked) throw Object.assign(new Error('storage locked'), { code: 'FKN_E2E_LOCKED', name: 'StorageLockedError' })
+        if (this.stampOf(this.currentFiles().get('sh/meta.json')) !== stamp) {
+          throw Object.assign(new Error('Concurrent update, retry'), { code: 'FKN_STORAGE_CONFLICT' })
+        }
         this.currentFiles().set('sh/meta.json', new TextEncoder().encode(JSON.stringify(manifest)))
       },
       readFile: async (blobKey) => {
@@ -362,9 +378,9 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
         if (cloud.accountName === 'banou') writesUnderAliceAfterSwitch.push(k)
         return basePort.writeFile(k, data)
       },
-      writeManifest: async (m) => {
+      writeManifest: async (m, stamp) => {
         if (cloud.accountName === 'banou') writesUnderAliceAfterSwitch.push('sh/meta.json')
-        return basePort.writeManifest(m)
+        return basePort.writeManifest(m, stamp)
       },
     }
 
@@ -597,9 +613,9 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
         callOrder.push(`writeFile:${blobKey}`)
         return basePort.writeFile(blobKey, data)
       },
-      writeManifest: async (m) => {
+      writeManifest: async (m, stamp) => {
         callOrder.push('writeManifest')
-        return basePort.writeManifest(m)
+        return basePort.writeManifest(m, stamp)
       },
       removeFile: async (blobKey) => {
         callOrder.push(`removeFile:${blobKey}`)
@@ -638,9 +654,9 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     }
     const orderedPort: CloudStoragePort = {
       ...basePort,
-      writeManifest: async (m) => {
+      writeManifest: async (m, stamp) => {
         orderPortCalls.push('writeManifest')
-        return basePort.writeManifest(m)
+        return basePort.writeManifest(m, stamp)
       },
       removeFile: async (k) => {
         orderPortCalls.push(`removeFile:${k}`)
@@ -723,6 +739,87 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
       devY.engine.dispose()
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('merges again when another device wrote the manifest after this pass read it', async () => {
+    vi.stubGlobal('navigator', {})
+    try {
+      const cloud = new FakeCloudStore()
+      const devX = await makeDevice()
+      const devY = await makeDevice()
+      devX.memFs.writeFile('/f.txt', 'keep me', { mode: 0o644 })
+      const syncX = createCloudSyncController(cloud.port(), devX.bridge)
+      await syncX.start()
+
+      const basePort = cloud.port()
+      let holdNextWrite = false
+      let xPass: Promise<unknown> | null = null
+      const portY: CloudStoragePort = {
+        ...basePort,
+        writeManifest: async (m, stamp) => {
+          if (holdNextWrite) {
+            holdNextWrite = false
+            xPass = syncX.syncNow()
+          }
+          await xPass
+          return basePort.writeManifest(m, stamp)
+        },
+      }
+      const syncY = createCloudSyncController(portY, devY.bridge)
+      await syncY.start()
+      expect(devY.memFs.readText('/f.txt')).toBe('keep me')
+
+      await new Promise((r) => setTimeout(r, 5))
+      devX.memFs.rm('/f.txt')
+      await devX.engine.flush()
+      await new Promise((r) => setTimeout(r, 5))
+      devY.memFs.setattr('/f.txt', { mode: 0o600 })
+      await devY.engine.flush()
+
+      // Y read the manifest before X removed /f.txt and its blob, and writes after X.
+      holdNextWrite = true
+      await syncY.syncNow()
+      await syncX.syncNow()
+      const devZ = await makeDevice()
+      const syncZ = createCloudSyncController(cloud.port(), devZ.bridge)
+      await syncZ.start()
+
+      expect(syncY.getState()).toMatchObject({ status: 'synced', error: null })
+      expect(devZ.memFs.readText('/f.txt')).toBe('keep me')
+      expect(devZ.memFs.stat('/f.txt')?.mode).toBe(0o600)
+      expect(devX.memFs.readText('/f.txt')).toBe('keep me')
+
+      for (const ctrl of [syncX, syncY, syncZ]) ctrl.stop()
+      for (const dev of [devX, devY, devZ]) dev.engine.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('stops retrying a manifest write that keeps conflicting', async () => {
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+    try {
+      const cloud = new FakeCloudStore()
+      const dev = await makeDevice()
+      let writes = 0
+      const port: CloudStoragePort = {
+        ...cloud.port(),
+        writeManifest: async () => {
+          writes++
+          throw Object.assign(new Error('Concurrent update, retry'), { code: 'FKN_STORAGE_CONFLICT' })
+        },
+      }
+      const ctrl = createCloudSyncController(port, dev.bridge)
+      await ctrl.start()
+
+      expect(writes).toBe(6)
+      expect(ctrl.getState().status).toBe('error')
+
+      ctrl.stop()
+      dev.engine.dispose()
+    } finally {
+      random.mockRestore()
     }
   })
 })
