@@ -27,6 +27,7 @@ export interface WorkspaceBlobStore {
   readBlob(blobName: string): Promise<Uint8Array | null>
   writeBlob(blobName: string, data: Uint8Array): Promise<void>
   deleteBlob(blobName: string): Promise<void>
+  listBlobs(): Promise<string[]>
 }
 
 type StoredSlot = {
@@ -214,6 +215,15 @@ export class OpfsStore implements WorkspaceBlobStore {
       // manifest may reference it: rewriting it in place would truncate it first, and a crash there loses that file.
       if ((await handle.getFile()).size === data.byteLength) return
       await this.#writeFileBytes(handle, data)
+    })
+  }
+
+  listBlobs(): Promise<string[]> {
+    return this.#enqueueIo(async () => {
+      const { blobs } = await this.#dirs(true)
+      const names: string[] = []
+      for await (const name of blobs.keys()) names.push(name)
+      return names
     })
   }
 

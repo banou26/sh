@@ -68,6 +68,7 @@ export function createWorkspaceEngine(
   opts: WorkspaceEngineOptions = {},
 ): WorkspaceEngine {
   let opfsEnabled = false
+  let blobsSwept = false
   let lastOpfsGen = 0
   let currentManifest: PersistedManifest = { v: 1, updatedAt: 0, entries: {} }
   const memFsStampByPath = new Map<string, string>()
@@ -168,13 +169,18 @@ export function createWorkspaceEngine(
     for (const entry of Object.values(nextEntries)) {
       if (entry.type === 'file') referencedHashes.add(entry.sha256)
     }
-    const obsolete = new Set<string>()
-    for (const entry of Object.values(prevEntries)) {
-      if (entry.type === 'file' && !referencedHashes.has(entry.sha256)) {
-        obsolete.add(entry.sha256)
-      }
+    const candidates = new Set<string>()
+    // The first commit of a session also collects what a failed or interrupted persist left behind. Later commits
+    // check only the previous manifest's blobs: listing 10,000 OPFS entries takes about 1 s in WebKit.
+    if (!blobsSwept) {
+      blobsSwept = true
+      for (const name of (await withOpfs('listBlobs', () => store.listBlobs())) ?? []) candidates.add(name)
     }
-    for (const hash of obsolete) {
+    for (const entry of Object.values(prevEntries)) {
+      if (entry.type === 'file') candidates.add(entry.sha256)
+    }
+    for (const hash of candidates) {
+      if (referencedHashes.has(hash)) continue
       await withOpfs(`deleteBlob ${hash}`, () => store.deleteBlob(opfsBlobNameForHash(hash)))
     }
   }

@@ -134,6 +134,10 @@ class MemoryBlobStore implements WorkspaceBlobStore {
   async deleteBlob(blobName: string): Promise<void> {
     this.blobs.delete(blobName)
   }
+
+  async listBlobs(): Promise<string[]> {
+    return [...this.blobs.keys()]
+  }
 }
 
 const makeDevice = async () => {

@@ -62,6 +62,10 @@ class MockBlobStore implements WorkspaceBlobStore {
   async deleteBlob(blobName: string): Promise<void> {
     this.blobs.delete(blobName)
   }
+
+  async listBlobs(): Promise<string[]> {
+    return [...this.blobs.keys()]
+  }
 }
 
 class InMemoryFileHandle {
@@ -116,6 +120,11 @@ class InMemoryDirHandle {
       this.files.set(name, f)
     }
     return f
+  }
+
+  async *keys() {
+    yield* this.files.keys()
+    yield* this.dirs.keys()
   }
 
   async removeEntry(name: string) {
@@ -540,6 +549,36 @@ describe('createWorkspaceEngine invariants', () => {
     expect(store.manifestWrites.length).toBe(writesAfter)
 
     engine.dispose()
+  })
+
+  it('collects the blob of a persist whose manifest never committed on the next commit', async () => {
+    const storageRoot = new InMemoryDirHandle()
+    useInMemoryOpfs(storageRoot)
+    const memFs = new MemoryFs()
+    const engine = createWorkspaceEngine(memFs, new OpfsStore())
+    await engine.hydrate()
+    const root = storageRoot.dirs.get('sh-v1')!
+    const getFileHandle = root.getFileHandle.bind(root)
+    root.getFileHandle = async (name, opts) => {
+      if (opts?.create) throw new DOMException('full', 'QuotaExceededError')
+      return await getFileHandle(name, opts)
+    }
+    memFs.writeFile('/big.bin', 'never committed', { mode: 0o644 })
+    await engine.flush()
+    engine.dispose()
+    const blobs = root.dirs.get('blobs')!.files
+    const orphan = await sha256Hex(new TextEncoder().encode('never committed'))
+    expect(blobs.has(orphan)).toBe(true)
+
+    Reflect.deleteProperty(root, 'getFileHandle')
+    const nextFs = new MemoryFs()
+    const next = createWorkspaceEngine(nextFs, new OpfsStore())
+    await next.hydrate()
+    nextFs.writeFile('/note.txt', 'kept', { mode: 0o644 })
+    await next.flush()
+    next.dispose()
+    expect(blobs.has(orphan)).toBe(false)
+    expect(blobs.has(await sha256Hex(new TextEncoder().encode('kept')))).toBe(true)
   })
 
   it('skips a file the guest removes while an earlier file is hashed, and still saves the rest', async () => {
