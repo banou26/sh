@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -986,6 +986,8 @@ try {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     await waitForServer(BASE_URL)
+    const served = await (await fetch(BASE_URL)).text()
+    assert(served === readFileSync(resolve(root, 'build/index.html'), 'utf8'), `port ${PORT} is not serving this build`)
   }
 
   const rangeCheck = await verifyRangeHeaders(BASE_URL)
