@@ -21,6 +21,15 @@ const selectedBrowsers = new Set(
     ? process.argv[browsersArgIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
     : defaultBrowsers,
 )
+const ENGINES = ['chromium', 'firefox', 'webkit', 'safari']
+const unknownBrowsers = [...selectedBrowsers].filter((name) => !ENGINES.includes(name))
+if (unknownBrowsers.length > 0) {
+  throw new Error(`unknown --browsers ${unknownBrowsers.join(',')}: use ${ENGINES.join(',')}`)
+}
+const runSafari = process.platform === 'darwin' && selectedBrowsers.has('safari') && !skipSafari
+if (!runSafari && !['chromium', 'firefox', 'webkit'].some((name) => selectedBrowsers.has(name))) {
+  throw new Error('--browsers runs no engine here: safari needs macOS and no --no-safari')
+}
 
 const PORT = 4590
 const BASE_URL = targetUrl ? targetUrl.replace(/\/+$/, '') : `http://127.0.0.1:${PORT}`
@@ -989,13 +998,8 @@ try {
   const webkitReport = selectedBrowsers.has('webkit')
     ? await testPlaywrightEngine('Playwright WebKit', webkit, { headless: true }, BASE_URL)
     : { skipped: true }
-  if (process.platform === 'darwin' && selectedBrowsers.has('safari') && !skipSafari) {
-    console.error('[verify] Safari 27.2: starting')
-  }
-  const safariReport =
-    process.platform === 'darwin' && selectedBrowsers.has('safari') && !skipSafari
-      ? await runRealSafari(BASE_URL)
-      : { skipped: true }
+  if (runSafari) console.error('[verify] Safari 27.2: starting')
+  const safariReport = runSafari ? await runRealSafari(BASE_URL) : { skipped: true }
 
   console.log(
     JSON.stringify(
