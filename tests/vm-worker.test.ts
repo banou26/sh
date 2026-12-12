@@ -1,0 +1,79 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+// src/vm.worker.ts runs with a stub `self` and a fake kernel: each test loads a fresh copy.
+const h = vi.hoisted(() => ({
+  kernel: null as unknown,
+}))
+
+vi.mock('unkernel/web', async () => {
+  const { MemoryFs } = await vi.importActual<typeof import('unkernel/node')>('unkernel/node')
+  return {
+    MemoryFs,
+    checkSupport: async () => ({ ok: true, problems: [] }),
+    createKernel: async () => h.kernel,
+  }
+})
+vi.mock('../src/guest-init.ts', () => ({
+  fetchGuestBootstrapAssets: async () => null,
+  initGuestEnvironment: async () => {},
+}))
+vi.mock('../src/net-fkn.ts', () => ({
+  createFknNetStack: () => ({ close: () => {} }),
+  warmFknDataPlane: async () => {},
+}))
+vi.mock('../src/opfs-store.ts', () => ({ OpfsStore: class {} }))
+vi.mock('../src/workspace-fs.ts', () => ({
+  createWorkspaceEngine: () => ({ hydrate: async () => {}, schedulePersist: () => {} }),
+}))
+
+async function loadWorker() {
+  vi.resetModules()
+  const posted: Array<Record<string, unknown>> = []
+  let onMessage: (ev: { data: unknown }) => void = () => {}
+  vi.stubGlobal('self', {
+    postMessage: (msg: Record<string, unknown>) => posted.push(msg),
+    addEventListener: (_type: string, fn: typeof onMessage) => {
+      onMessage = fn
+    },
+  })
+  await import('../src/vm.worker.ts')
+  let nextId = 1
+  return {
+    posted,
+    send: (msg: Record<string, unknown>) => onMessage({ data: msg }),
+    rpc: async (msg: Record<string, unknown>) => {
+      const id = nextId++
+      onMessage({ data: { ...msg, type: 'rpc', id } })
+      let result: Record<string, unknown> | undefined
+      await vi.waitFor(() => {
+        result = posted.find((m) => m.type === 'rpc:result' && m.id === id)
+        expect(result).toBeDefined()
+      })
+      return result!
+    },
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('vm worker', () => {
+  it('refuses to create a workspace name over 255 bytes', async () => {
+    const worker = await loadWorker()
+    const long = `${'报'.repeat(90)}.pdf`
+    const data = new Uint8Array([1])
+
+    const write = await worker.rpc({ method: 'fs:write', path: `/${long}`, data })
+    expect(write).toMatchObject({ ok: false, error: expect.stringContaining('ENAMETOOLONG') })
+    const nested = await worker.rpc({ method: 'fs:write', path: `/docs/${'z'.repeat(256)}/a.txt`, data })
+    expect(nested).toMatchObject({ ok: false, error: expect.stringContaining('ENAMETOOLONG') })
+    const mkdir = await worker.rpc({ method: 'fs:mkdir', path: `/${'d'.repeat(256)}` })
+    expect(mkdir).toMatchObject({ ok: false, error: expect.stringContaining('ENAMETOOLONG') })
+
+    const fits = await worker.rpc({ method: 'fs:write', path: `/${'f'.repeat(255)}`, data })
+    expect(fits).toMatchObject({ ok: true })
+    const list = await worker.rpc({ method: 'fs:list', path: '/' })
+    expect((list.result as Array<{ name: string }>).map((e) => e.name)).toEqual(['f'.repeat(255)])
+  })
+})

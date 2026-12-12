@@ -3,7 +3,7 @@ import { checkSupport, createKernel, MemoryFs, type KernelInstance, type Pty } f
 
 import { fetchGuestBootstrapAssets, initGuestEnvironment } from './guest-init.ts'
 import { createHostTools, WORKSPACE_MOUNT_PATH, type HostToolsBridge } from './host-tools.ts'
-import { normalizePath } from './manifest.ts'
+import { hasOverlongName, normalizePath } from './manifest.ts'
 import { createFknNetStack, warmFknDataPlane } from './net-fkn.ts'
 import type { FknNetStack } from './net-stack.ts'
 import { OpfsStore } from './opfs-store.ts'
@@ -100,6 +100,12 @@ const hostTools = createHostTools({
   bridge: hostBridge,
   log: (message) => post({ type: 'log', message }),
 })
+
+const writablePath = (path: string): string => {
+  const normalized = normalizePath(path)
+  if (hasOverlongName(normalized)) throw new Error(`ENAMETOOLONG: ${normalized}`)
+  return normalized
+}
 
 const listDir = (dirPath: string): FsEntryInfo[] => {
   const base = normalizePath(dirPath)
@@ -232,7 +238,7 @@ async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<v
         break
       case 'fs:write':
         memFs.writeFile(
-          normalizePath(msg.path),
+          writablePath(msg.path),
           msg.data,
           msg.mode !== undefined ? { mode: msg.mode } : undefined,
         )
@@ -240,7 +246,7 @@ async function handleRpc(msg: Extract<MainToWorker, { type: 'rpc' }>): Promise<v
         result = true
         break
       case 'fs:mkdir':
-        memFs.mkdirp(normalizePath(msg.path), msg.mode !== undefined ? { mode: msg.mode } : undefined)
+        memFs.mkdirp(writablePath(msg.path), msg.mode !== undefined ? { mode: msg.mode } : undefined)
         workspace.schedulePersist()
         result = true
         break

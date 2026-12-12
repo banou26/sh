@@ -55,6 +55,18 @@ describe('normalizePath and opaque cloud blob keys', () => {
     const cloned = cloneManifest({ v: 1, updatedAt: 10, workspaceId: 'ws-a', entries: {} })
     expect(cloned.workspaceId).toBe('ws-a')
   })
+
+  it('drops entries with a name over 255 bytes instead of rejecting the manifest', () => {
+    const long = `${'报'.repeat(90)}.pdf`
+    const dir = { type: 'dir', mode: 0o755, mtimeMs: 1, updatedAt: 1 } as const
+    const manifest = {
+      v: 1,
+      updatedAt: 10,
+      entries: { '/ok': dir, [`/${long}`]: dir, [`/${long}/inner`]: dir, [`/ok/${'z'.repeat(256)}`]: dir, '/ok/fits': dir },
+    }
+    expect(isManifestValid(manifest)).toBe(true)
+    expect(Object.keys(manifest.entries)).toEqual(['/ok', '/ok/fits'])
+  })
 })
 
 describe('mergeManifests', () => {

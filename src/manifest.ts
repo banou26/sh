@@ -68,6 +68,12 @@ export const normalizePath = (p: string): string => {
   return parts.length === 0 ? '/' : `/${parts.join('/')}`
 }
 
+const utf8 = new TextEncoder()
+
+/** Whether a path has a name over NAME_MAX (255 bytes): the guest stops listing a directory at such a name and cannot remove it. */
+export const hasOverlongName = (path: string): boolean =>
+  path.split('/').some((name) => utf8.encode(name).length > 255)
+
 export const pathDepth = (p: string): number => (p === '/' ? 0 : p.split('/').length - 1)
 
 export const parentPath = (p: string): string => {
@@ -158,6 +164,7 @@ const isEntryValid = (entry: unknown): entry is PersistedEntry => {
   }
 }
 
+/** Also deletes, in place, the entries with an overlong name, so that one such name does not discard the whole manifest. */
 export const isManifestValid = (raw: unknown): raw is PersistedManifest => {
   if (!raw || typeof raw !== 'object') return false
   const m = raw as Record<string, unknown>
@@ -177,6 +184,7 @@ export const isManifestValid = (raw: unknown): raw is PersistedManifest => {
       return false
     }
     if (!isEntryValid(val)) return false
+    if (hasOverlongName(key)) delete (m.entries as Record<string, unknown>)[key]
   }
   return true
 }
