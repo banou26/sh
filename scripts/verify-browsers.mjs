@@ -528,7 +528,7 @@ async function testChromium(baseUrl) {
     })
     const dlFile = await page.evaluate(() => {
       const d = window.__shSpike.getLastDownload()
-      return d ? { filename: d.filename, size: d.size, text: new TextDecoder().decode(d.data) } : null
+      return d ? { filename: d.filename, size: d.size, text: new TextDecoder().decode(d.head) } : null
     })
     assert(
       dlFileRes.exitCode === 0 &&
@@ -546,7 +546,7 @@ async function testChromium(baseUrl) {
     })
     const dlDir = await page.evaluate(() => {
       const d = window.__shSpike.getLastDownload()
-      return d ? { filename: d.filename, mimeType: d.mimeType, size: d.size, head: Array.from(d.data.slice(0, 2)) } : null
+      return d ? { filename: d.filename, mimeType: d.mimeType, size: d.size, head: Array.from(d.head.slice(0, 2)) } : null
     })
     assert(
       dlDirRes.exitCode === 0 &&

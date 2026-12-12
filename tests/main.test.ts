@@ -322,6 +322,23 @@ describe('text drop', () => {
   })
 })
 
+describe('download', () => {
+  it('keeps only the head of the last download for the test hook', async () => {
+    const app = await loadMain()
+    app.ready()
+    const payload = new Uint8Array(1024 * 1024).map((_, i) => i % 251)
+
+    app.worker().emit({ type: 'host:download', reqId: 7, filename: 'big.bin', data: payload, mimeType: 'application/gzip' })
+
+    expect(app.worker().posted.at(-1)).toEqual({ type: 'host:response', reqId: 7, ok: true, result: null })
+    const record = app.spike.getLastDownload()!
+    expect(record).toMatchObject({ filename: 'big.bin', size: payload.byteLength, mimeType: 'application/gzip' })
+    expect(record.head).toEqual(payload.slice(0, 64))
+    const kept = Object.values(record).filter((value) => value instanceof Uint8Array)
+    expect(kept.map((bytes) => bytes.byteLength)).toEqual([64])
+  })
+})
+
 describe('session restart', () => {
   it('restarts on Enter after a boot failure, but not after an error in a booted worker', async () => {
     const app = await loadMain()

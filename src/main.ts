@@ -34,7 +34,8 @@ export interface RecordedDownload {
   filename: string
   size: number
   mimeType: string
-  data: Uint8Array
+  /** The first 64 bytes: the page keeps no full copy of a download. */
+  head: Uint8Array
 }
 
 type DroppedEntryItem = { kind: 'dir'; relPath: string } | { kind: 'file'; relPath: string; file: File }
@@ -336,10 +337,9 @@ function closeAllFsaaMounts(): void {
   }
 }
 
-function triggerBrowserDownload(filename: string, data: Uint8Array, mimeType: string): void {
-  const copy = new Uint8Array(data)
-  lastDownload = { filename, size: copy.byteLength, mimeType, data: copy }
-  const blob = new Blob([copy], { type: mimeType || 'application/octet-stream' })
+function triggerBrowserDownload(filename: string, data: Uint8Array<ArrayBuffer>, mimeType: string): void {
+  lastDownload = { filename, size: data.byteLength, mimeType, head: data.slice(0, 64) }
+  const blob = new Blob([data], { type: mimeType || 'application/octet-stream' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -349,7 +349,7 @@ function triggerBrowserDownload(filename: string, data: Uint8Array, mimeType: st
   a.click()
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
-  showToast(`Downloaded ${filename} (${copy.byteLength} B)`)
+  showToast(`Downloaded ${filename} (${data.byteLength} B)`)
 }
 
 function promptForDirectoryPicker(

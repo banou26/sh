@@ -48,7 +48,7 @@ export type WorkerToMain =
   | { type: 'log'; message: string }
   | { type: 'rpc:result'; id: number; ok: true; result: unknown }
   | { type: 'rpc:result'; id: number; ok: false; error: string }
-  | { type: 'host:download'; reqId: number; filename: string; data: Uint8Array; mimeType: string }
+  | { type: 'host:download'; reqId: number; filename: string; data: Uint8Array<ArrayBuffer>; mimeType: string }
   | { type: 'host:fsaa-pick'; reqId: number; mountPath: string; readOnly: boolean }
   | { type: 'host:fsaa-cancel'; mountPath: string }
   | { type: 'host:fsaa-release'; mountId: number }
