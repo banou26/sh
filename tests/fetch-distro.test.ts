@@ -55,6 +55,14 @@ const put = (dir: string, name: string, content: string) => {
 const releaseIndex = (dir: string, file: string, image: string) =>
   put(dir, 'distros.json', JSON.stringify({ distros: [{ name: 'alpine', file, size: readFileSync(image).length, sha256: sha256(image) }] }))
 
+/** Puts a `gh` on the scratch PATH whose `release download --output <path>` writes `served` and exits 0. */
+const fakeGh = (dir: string, served: string) =>
+  writeFileSync(
+    join(dir, 'bin/gh'),
+    `#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  [ "$1" = --output ] && /bin/cp '${served}' "$2"\n  shift\ndone\n`,
+    { mode: 0o755 },
+  )
+
 const fetchDistro = (dir: string, routes: Record<string, string | null>) =>
   spawnSync(execPath, ['--import', pathToFileURL(join(dir, 'mock-fetch.mjs')).href, join(dir, 'scripts/fetch-distro.mjs')], {
     env: { PATH: join(dir, 'bin'), MOCK_ROUTES: JSON.stringify(routes) },
@@ -107,6 +115,29 @@ describe('fetch-distro', () => {
     const res = fetchDistro(dir, { [asset('alpine.erofs')]: REAL_IMAGE })
 
     expect(res.stderr).toBe('')
+    expect(res.status).toBe(0)
+    expect(readdirSync(join(dir, 'public/distros'))).toEqual(['alpine.erofs'])
+    expect(sha256(join(dir, 'public/distros/alpine.erofs'))).toBe(sha256(REAL_IMAGE))
+  })
+
+  it('keeps a gh fallback download out of public/distros unless it matches the pin', () => {
+    const dir = scratchRoot()
+    fakeGh(dir, put(dir, 'swapped', 'TRUNCATED-PARTIAL-IMAGE'))
+
+    const res = fetchDistro(dir, { [asset('alpine.erofs')]: null })
+
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain('alpine.erofs does not match its pin')
+    expect(readdirSync(join(dir, 'public/distros'))).toEqual([])
+  })
+
+  it('installs the pinned image through the gh fallback', () => {
+    if (!existsSync(REAL_IMAGE)) return
+    const dir = scratchRoot()
+    fakeGh(dir, REAL_IMAGE)
+
+    const res = fetchDistro(dir, { [asset('alpine.erofs')]: null })
+
     expect(res.status).toBe(0)
     expect(readdirSync(join(dir, 'public/distros'))).toEqual(['alpine.erofs'])
     expect(sha256(join(dir, 'public/distros/alpine.erofs'))).toBe(sha256(REAL_IMAGE))

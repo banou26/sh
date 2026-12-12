@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -46,12 +46,12 @@ async function fetchUrlBuffer(url, ghReleaseName) {
         ['release', 'download', tag, '--repo', 'pithings/unkernel', '--pattern', ghReleaseName, '--output', tmpFile, '--clobber'],
         { stdio: 'inherit' },
       )
+      return await readFile(tmpFile)
     } catch {
       throw err
+    } finally {
+      await rm(tmpFile, { force: true })
     }
-    const buf = await readFile(tmpFile)
-    await rename(tmpFile, resolve(outDir, ghReleaseName))
-    return buf
   }
 }
 
