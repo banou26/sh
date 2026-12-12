@@ -138,6 +138,10 @@ class MemoryBlobStore implements WorkspaceBlobStore {
   async listBlobs(): Promise<string[]> {
     return [...this.blobs.keys()]
   }
+
+  watchCommits(): () => void {
+    return () => {}
+  }
 }
 
 const makeDevice = async () => {

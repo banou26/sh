@@ -66,6 +66,10 @@ class MockBlobStore implements WorkspaceBlobStore {
   async listBlobs(): Promise<string[]> {
     return [...this.blobs.keys()]
   }
+
+  watchCommits(): () => void {
+    return () => {}
+  }
 }
 
 class InMemoryFileHandle {
@@ -141,8 +145,16 @@ afterEach(() => {
 })
 
 const useInMemoryOpfs = (storageRoot: InMemoryDirHandle): void => {
+  let held: Promise<unknown> = Promise.resolve()
+  const locks = {
+    request: <T>(_name: string, fn: () => Promise<T>): Promise<T> => {
+      const run = held.then(fn)
+      held = run.catch(() => {})
+      return run
+    },
+  }
   Object.defineProperty(globalThis, 'navigator', {
-    value: { storage: { getDirectory: async () => storageRoot } },
+    value: { storage: { getDirectory: async () => storageRoot }, locks },
     configurable: true,
   })
 }
@@ -176,6 +188,35 @@ describe('OpfsStore two-slot rotation and corruption handling', () => {
     // Corrupt remaining slot -> returns 'corrupt' instead of 'empty'.
     rootDir.files.get('meta-a.json')!.bytes = new TextEncoder().encode('truncated')
     expect(await opfs.readManifest()).toEqual({ kind: 'corrupt' })
+  })
+
+  it('brings an idle tab up to date when another tab saves, so its next write keeps that edit', async () => {
+    useInMemoryOpfs(new InMemoryDirHandle())
+    const memA = new MemoryFs()
+    const tabA = createWorkspaceEngine(memA, new OpfsStore())
+    await tabA.hydrate()
+    memA.writeFile('/notes.txt', 'v1\n', { mode: 0o644 })
+    await tabA.flush()
+    const memB = new MemoryFs()
+    const tabB = createWorkspaceEngine(memB, new OpfsStore())
+    await tabB.hydrate()
+
+    const settle = async (memFs: MemoryFs, text: string): Promise<void> => {
+      for (let i = 0; i < 50 && memFs.readText('/notes.txt') !== text; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+    memA.writeFile('/notes.txt', 'v1\nfrom A\n', { mode: 0o644 })
+    await tabA.flush()
+    await settle(memB, 'v1\nfrom A\n')
+    expect(memB.readText('/notes.txt')).toBe('v1\nfrom A\n')
+
+    memB.writeFile('/notes.txt', `${memB.readText('/notes.txt')}from B\n`, { mode: 0o644 })
+    await tabB.flush()
+    await settle(memA, 'v1\nfrom A\nfrom B\n')
+    expect(memA.readText('/notes.txt')).toBe('v1\nfrom A\nfrom B\n')
+    tabA.dispose()
+    tabB.dispose()
   })
 
   it('keeps a committed blob when a copy of its file is persisted and the tab dies mid-write', async () => {

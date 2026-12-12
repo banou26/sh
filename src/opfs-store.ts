@@ -28,6 +28,8 @@ export interface WorkspaceBlobStore {
   writeBlob(blobName: string, data: Uint8Array): Promise<void>
   deleteBlob(blobName: string): Promise<void>
   listBlobs(): Promise<string[]>
+  /** While subscribed, announces this store's manifest commits to other tabs and calls `listener` on theirs. */
+  watchCommits(listener: () => void): () => void
 }
 
 type StoredSlot = {
@@ -51,6 +53,7 @@ const isSlotValid = (raw: unknown): raw is StoredSlot => {
 export class OpfsStore implements WorkspaceBlobStore {
   #ioChain: Promise<unknown> = Promise.resolve()
   #lockChain: Promise<unknown> = Promise.resolve()
+  #commits: BroadcastChannel | null = null
 
   #enqueueIo<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.#ioChain.then(fn, fn)
@@ -192,7 +195,18 @@ export class OpfsStore implements WorkspaceBlobStore {
       const slot: StoredSlot = { v: 1, gen, manifest }
       const handle = (await root.getFileHandle(slotName, { create: true })) as SyncHandleCapable
       await this.#writeFileBytes(handle, textEncoder.encode(JSON.stringify(slot)))
+      this.#commits?.postMessage(gen)
     })
+  }
+
+  watchCommits(listener: () => void): () => void {
+    const channel = new BroadcastChannel(OPFS_LOCK_NAME)
+    channel.onmessage = () => listener()
+    this.#commits = channel
+    return () => {
+      channel.close()
+      this.#commits = null
+    }
   }
 
   readBlob(blobName: string): Promise<Uint8Array | null> {

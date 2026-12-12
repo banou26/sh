@@ -801,15 +801,22 @@ export function createWorkspaceEngine(
     )
   }
 
+  const persistInBackground = (): void => {
+    void persistNow().catch((err: unknown) => {
+      opts.onLog?.(`persist failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+  }
+
   const schedulePersist = (): void => {
     if (persistTimer !== null) clearTimeout(persistTimer)
     persistTimer = setTimeout(() => {
       persistTimer = null
-      void persistNow().catch((err: unknown) => {
-        opts.onLog?.(`persist failed: ${err instanceof Error ? err.message : String(err)}`)
-      })
+      persistInBackground()
     }, PERSIST_DEBOUNCE_MS)
   }
+
+  // Another tab committed: merge its generation now, before this tab's next write builds on stale files.
+  const unwatchCommits = store.watchCommits(persistInBackground)
 
   const unsubChange = memFs.onChange((change) => {
     if (suppressChangeDepth > 0) return
@@ -833,6 +840,7 @@ export function createWorkspaceEngine(
         persistTimer = null
       }
       unsubChange()
+      unwatchCommits()
     },
   }
 }
