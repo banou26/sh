@@ -806,6 +806,41 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     }
   })
 
+  it('reports a remote file whose blob is missing', async () => {
+    const cloud = new FakeCloudStore()
+    const bytes = new TextEncoder().encode('lost')
+    cloud.currentFiles().set(
+      'sh/meta.json',
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          updatedAt: 500,
+          workspaceId: 'ws-missing',
+          entries: {
+            '/lost.txt': {
+              type: 'file',
+              mode: 0o644,
+              size: bytes.byteLength,
+              mtimeMs: 500,
+              updatedAt: 500,
+              sha256: await sha256Hex(bytes),
+              blobKey: 'sh/blobs/gone',
+            },
+          },
+        } satisfies PersistedManifest),
+      ),
+    )
+    const dev = await makeDevice()
+    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+    await ctrl.start()
+
+    expect(ctrl.getState().status).toBe('synced')
+    expect(ctrl.getState().error).toBe('Skipped 1 missing or corrupted remote file(s)')
+
+    ctrl.stop()
+    dev.engine.dispose()
+  })
+
   it('removes the blobs that interrupted passes uploaded once a later pass writes the manifest', async () => {
     const cloud = new FakeCloudStore()
     const dev = await makeDevice()

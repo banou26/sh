@@ -186,7 +186,7 @@ const formatSyncWarning = (
     parts.push(`Skipped ${otherSkipped} file(s) during cloud upload`)
   }
   if (corruptedCount > 0) {
-    parts.push(`Skipped ${corruptedCount} corrupted remote file(s)`)
+    parts.push(`Skipped ${corruptedCount} missing or corrupted remote file(s)`)
   }
   return parts.length > 0 ? parts.join('; ') : null
 }
@@ -266,9 +266,7 @@ export function createCloudSyncController(
       if (!entry || entry.type !== 'file') continue
       ensureSameAccount()
       const bytes = await port.readFile(entry.blobKey)
-      if (!bytes) continue
-      const actualSha = await sha256Hex(bytes)
-      if (actualSha !== entry.sha256) {
+      if (!bytes || (await sha256Hex(bytes)) !== entry.sha256) {
         corruptedPaths.push(path)
         continue
       }
