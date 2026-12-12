@@ -451,7 +451,12 @@ async function handleFsaaPick(mountPath: string, readOnly: boolean): Promise<{ m
   }
 
   const mountId = nextFsaaMountId++
-  const server = createFsaaRpcServer(createFsaaHandleFs(handle, { readOnly }))
+  const server = createFsaaRpcServer(
+    createFsaaHandleFs(handle, {
+      readOnly,
+      onSaveError: (err) => showToast(`Save to host folder failed: ${err.message}`, { error: true }),
+    }),
+  )
   fsaaServers.set(mountId, server)
   term.focus()
   return { mountId, folderName: handle.name }

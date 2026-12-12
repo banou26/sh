@@ -17,6 +17,7 @@ class MemoryFakeFile implements FsaaFileHandle {
   lastModified: number
   #parent: MemoryFakeDir
   enableMove: boolean
+  failSaves = false
 
   constructor(
     name: string,
@@ -44,6 +45,7 @@ class MemoryFakeFile implements FsaaFileHandle {
         chunks.push(bytes)
       },
       close: async () => {
+        if (this.failSaves) throw new DOMException('Quota exceeded', 'QuotaExceededError')
         const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
         const next = new Uint8Array(total)
         let off = 0
@@ -129,6 +131,25 @@ class MemoryFakeDir implements FsaaDirectoryHandle {
     }
   }
 }
+
+async function bootWithMount(
+  root: MemoryFakeDir,
+  onSaveError?: (err: FsError) => void,
+): Promise<Awaited<ReturnType<typeof createKernel>>> {
+  const server = createFsaaRpcServer(createFsaaHandleFs(root, { onSaveError }))
+  const remoteFs = createRemoteFsaaFs(async (op) => {
+    const res = await server.handle(op)
+    if (!res.ok) throw new FsError(res.code, res.error)
+    return res.result
+  })
+  const vm = await createKernel()
+  await vm.exec('mkdir', ['-p', '/mnt/h'])
+  await vm.mount('/mnt/h', remoteFs)
+  return vm
+}
+
+const hostText = (root: MemoryFakeDir, name: string): string =>
+  new TextDecoder().decode((root.children.get(name) as MemoryFakeFile).data)
 
 describe('fsaa-fs', () => {
   it('supports getattr, readdir, create, write, append, truncate, mkdir, remove, and rename', async () => {
@@ -274,6 +295,61 @@ describe('fsaa-fs', () => {
       await mount.unmount()
       await server.closeAll()
       expect(mount.mounted).toBe(false)
+    } finally {
+      await vm.stop().catch(() => {})
+    }
+  })
+
+  it('shares one buffer between every open of a path', async () => {
+    const root = new MemoryFakeDir('shared')
+    root.children.set('t.txt', new MemoryFakeFile('t.txt', root, '0123456789\n'))
+    const vm = await bootWithMount(root)
+    try {
+      const res = await vm.exec('sh', [
+        '-c',
+        [
+          'cd /mnt/h',
+          'exec 3>>two.txt 4>>two.txt',
+          'echo a >&3',
+          'echo b >&4',
+          'cat two.txt',
+          'exec 3>&- 4>&-',
+          'exec 3>>t.txt',
+          'echo x >&3',
+          'truncate -s 0 t.txt',
+          'exec 3>&-',
+        ].join('\n'),
+      ])
+      expect(res.stderr).toBe('')
+      expect(res.stdout).toBe('a\nb\n')
+      expect(hostText(root, 'two.txt')).toBe('a\nb\n')
+      expect(hostText(root, 't.txt')).toBe('')
+    } finally {
+      await vm.stop().catch(() => {})
+    }
+  })
+
+  it('keeps a failed save, reports it, and returns it on the next write', async () => {
+    const root = new MemoryFakeDir('full')
+    const host = new MemoryFakeFile('f.txt', root, 'old\n')
+    root.children.set('f.txt', host)
+    const saveErrors: string[] = []
+    const vm = await bootWithMount(root, (err) => saveErrors.push(err.code))
+    try {
+      host.failSaves = true
+      const first = await vm.exec('sh', ['-c', 'printf "new\\n" > /mnt/h/f.txt'])
+      expect(first.exitCode).toBe(0)
+      expect(saveErrors).toEqual(['ENOSPC'])
+      expect(hostText(root, 'f.txt')).toBe('old\n')
+
+      const seen = await vm.exec('cat', ['/mnt/h/f.txt'])
+      expect(seen.stdout).toBe('new\n')
+
+      host.failSaves = false
+      const next = await vm.exec('sh', ['-c', 'echo more >> /mnt/h/f.txt'])
+      expect(next.exitCode).not.toBe(0)
+      expect(next.stderr).toContain('No space left on device')
+      expect(hostText(root, 'f.txt')).toBe('new\n')
     } finally {
       await vm.stop().catch(() => {})
     }

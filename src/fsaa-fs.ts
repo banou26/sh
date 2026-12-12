@@ -201,100 +201,40 @@ async function copyEntryInto(
   }
 }
 
-function createWritableFsFile(
-  handle: FsaaFileHandle,
-  path: string,
-  mode: number,
-  initialData: Uint8Array<ArrayBuffer>,
-  initialDirty: boolean,
-  initialMtimeMs: number,
-  append: boolean,
-): FsFile {
-  let data = initialData
-  let dirty = initialDirty
-  let mtimeMs = initialMtimeMs
-  let writeSeq = 0
-  let flushChain: Promise<void> = Promise.resolve()
-
-  const flushSerialized = (): Promise<void> => {
-    const run = flushChain.then(async () => {
-      if (!dirty) return
-      const seqAtStart = writeSeq
-      const snapshot = data.slice()
-      dirty = false
-      try {
-        await writeWholeFile(handle, snapshot, path)
-      } catch (err) {
-        if (writeSeq === seqAtStart) {
-          dirty = true
-        }
-        throw err
-      }
-    })
-    flushChain = run.catch(() => {})
-    return run
+function readRange(data: Uint8Array, offset: number, length: number, path: string): Uint8Array {
+  if (offset < 0 || length < 0) {
+    throw new FsError('EINVAL', `Invalid read range on ${path}`)
   }
+  if (offset >= data.length || length === 0) return new Uint8Array(0)
+  return data.slice(offset, Math.min(data.length, offset + length))
+}
 
-  return {
-    read(offset: number, length: number): Uint8Array {
-      if (offset < 0 || length < 0) {
-        throw new FsError('EINVAL', `Invalid read range on ${path}`)
-      }
-      if (offset >= data.length || length === 0) return new Uint8Array(0)
-      return data.slice(offset, Math.min(data.length, offset + length))
-    },
-    write(offset: number, chunk: Uint8Array): number {
-      const targetOffset = append ? data.length : offset
-      if (targetOffset < 0) {
-        throw new FsError('EINVAL', `Negative write offset on ${path}`)
-      }
-      const end = targetOffset + chunk.length
-      if (end > data.length) {
-        data = resizeBuffer(data, end)
-      }
-      data.set(chunk, targetOffset)
-      mtimeMs = Date.now()
-      writeSeq++
-      dirty = true
-      return chunk.length
-    },
-    getattr(): FsAttr {
-      return {
-        type: 'file',
-        mode,
-        uid: FS_DEFAULT_OWNER,
-        gid: FS_DEFAULT_OWNER,
-        size: data.length,
-        mtimeMs,
-        version: 0,
-      }
-    },
-    setattr(attr: FsSetAttr): void {
-      if (attr.size !== undefined && attr.size !== data.length) {
-        data = resizeBuffer(data, attr.size)
-        mtimeMs = Date.now()
-        writeSeq++
-        dirty = true
-      } else if (attr.mtimeMs !== undefined) {
-        mtimeMs = attr.mtimeMs
-      }
-    },
-    fsync(): Promise<void> {
-      return flushSerialized()
-    },
-    close(): Promise<void> {
-      return flushSerialized()
-    },
-  }
+/**
+ * The state every open of one path shares. Writers share `data`, which
+ * readers and path getattr/setattr also see, and the last writer's close
+ * saves it to the host. 9p drops close errors, so a failed save keeps the
+ * data dirty and the next write, fsync or close returns the error.
+ */
+interface OpenNode {
+  path: string
+  refs: number
+  writers: number
+  data: Uint8Array<ArrayBuffer> | null
+  mtimeMs: number
+  dirty: boolean
+  removed: boolean
+  error?: FsError
+  chain: Promise<void>
 }
 
 export function createFsaaHandleFs(
   root: FsaaDirectoryHandle,
-  opts: { readOnly?: boolean } = {},
+  opts: { readOnly?: boolean; onSaveError?: (err: FsError) => void } = {},
 ): Fs {
   const readOnly = Boolean(opts.readOnly)
   const dirMode = readOnly ? 0o555 : 0o755
   const fileMode = readOnly ? 0o444 : 0o644
+  const nodes = new Map<string, OpenNode>()
 
   const dirAttr = (): FsAttr => ({
     type: 'dir',
@@ -304,29 +244,183 @@ export function createFsaaHandleFs(
     version: 0,
   })
 
-  const fileAttrFromFile = (file: File): FsAttr => ({
+  const fileAttr = (size: number, mtimeMs: number): FsAttr => ({
     type: 'file',
     mode: fileMode,
     uid: FS_DEFAULT_OWNER,
     gid: FS_DEFAULT_OWNER,
-    size: file.size,
-    mtimeMs: file.lastModified,
+    size,
+    mtimeMs,
     version: 0,
   })
+
+  const hostFileAttr = async (handle: FsaaFileHandle, path: string): Promise<FsAttr> => {
+    try {
+      const file = await handle.getFile()
+      return fileAttr(file.size, file.lastModified)
+    } catch (err) {
+      throw toFsError(err, path)
+    }
+  }
+
+  const acquire = (path: string, writer: boolean): OpenNode => {
+    let node = nodes.get(path)
+    if (!node) {
+      node = {
+        path,
+        refs: 0,
+        writers: 0,
+        data: null,
+        mtimeMs: 0,
+        dirty: false,
+        removed: false,
+        chain: Promise.resolve(),
+      }
+      nodes.set(path, node)
+    }
+    node.refs++
+    if (writer) node.writers++
+    return node
+  }
+
+  const settle = (node: OpenNode): void => {
+    if (node.writers > 0 || node.dirty) return
+    node.data = null
+    if (node.refs === 0 && nodes.get(node.path) === node) nodes.delete(node.path)
+  }
+
+  const takeError = (node: OpenNode): void => {
+    const err = node.error
+    node.error = undefined
+    if (err) throw err
+  }
+
+  const save = (node: OpenNode): Promise<void> => {
+    const run = node.chain.then(async () => {
+      if (!node.dirty || node.removed || !node.data) return
+      const bytes = node.data.slice()
+      node.dirty = false
+      try {
+        const { parts } = normalizePosixSegments(node.path)
+        const parent = await resolveDirParts(root, parts.slice(0, -1))
+        const handle = await parent.getFileHandle(parts[parts.length - 1]!, { create: true })
+        await writeWholeFile(handle, bytes, node.path)
+        node.error = undefined
+      } catch (err) {
+        node.dirty = true
+        const fsErr = toFsError(err, node.path)
+        opts.onSaveError?.(fsErr)
+        throw fsErr
+      }
+    })
+    node.chain = run.catch(() => {})
+    return run
+  }
+
+  const closeWriter = async (node: OpenNode): Promise<void> => {
+    node.refs--
+    node.writers--
+    try {
+      if (node.writers > 0) return takeError(node)
+      await save(node).catch((err: FsError) => {
+        node.error = err
+        throw err
+      })
+    } finally {
+      settle(node)
+    }
+  }
+
+  const truncateNode = (node: OpenNode, size: number): void => {
+    if (size === node.data!.length) return
+    node.data = resizeBuffer(node.data!, size)
+    node.mtimeMs = Date.now()
+    node.dirty = true
+  }
+
+  const writerFile = (node: OpenNode, append: boolean): FsFile => ({
+    read: (offset, length) => readRange(node.data!, offset, length, node.path),
+    write(offset: number, chunk: Uint8Array): number {
+      takeError(node)
+      let data = node.data!
+      const at = append ? data.length : offset
+      if (at < 0) {
+        throw new FsError('EINVAL', `Negative write offset on ${node.path}`)
+      }
+      if (at + chunk.length > data.length) {
+        data = node.data = resizeBuffer(data, at + chunk.length)
+      }
+      data.set(chunk, at)
+      node.mtimeMs = Date.now()
+      node.dirty = true
+      return chunk.length
+    },
+    getattr: () => fileAttr(node.data!.length, node.mtimeMs),
+    setattr(attr: FsSetAttr): void {
+      if (attr.size !== undefined) {
+        truncateNode(node, attr.size)
+      } else if (attr.mtimeMs !== undefined) {
+        node.mtimeMs = attr.mtimeMs
+      }
+    },
+    async fsync(): Promise<void> {
+      takeError(node)
+      await save(node)
+    },
+    close: () => closeWriter(node),
+  })
+
+  const readerFile = (node: OpenNode, handle: FsaaFileHandle): FsFile => ({
+    async read(offset: number, length: number): Promise<Uint8Array> {
+      if (node.data) return readRange(node.data, offset, length, node.path)
+      if (offset < 0 || length < 0) {
+        throw new FsError('EINVAL', `Invalid read range on ${node.path}`)
+      }
+      try {
+        const file = await handle.getFile()
+        if (offset >= file.size || length === 0) return new Uint8Array(0)
+        const end = Math.min(file.size, offset + length)
+        return new Uint8Array(await file.slice(offset, end).arrayBuffer())
+      } catch (err) {
+        throw toFsError(err, node.path)
+      }
+    },
+    getattr: () =>
+      node.data ? fileAttr(node.data.length, node.mtimeMs) : hostFileAttr(handle, node.path),
+    close(): void {
+      node.refs--
+      settle(node)
+    },
+  })
+
+  const forget = (path: string): void => {
+    const node = nodes.get(path)
+    if (!node) return
+    node.removed = true
+    nodes.delete(path)
+  }
+
+  const moved = (from: string, to: string): void => {
+    forget(to)
+    for (const [key, node] of [...nodes]) {
+      if (key !== from && !key.startsWith(`${from}/`)) continue
+      nodes.delete(key)
+      node.path = to + key.slice(from.length)
+      nodes.set(node.path, node)
+    }
+  }
 
   return {
     async getattr(path: string): Promise<FsAttr> {
       const { normalized, parts } = normalizePosixSegments(path)
       if (parts.length === 0) return dirAttr()
+      const node = nodes.get(normalized)
+      if (node?.data) return fileAttr(node.data.length, node.mtimeMs)
       const parent = await resolveDirParts(root, parts.slice(0, -1))
       const child = await findChild(parent, parts[parts.length - 1]!, normalized)
       if (!child) throw new FsError('ENOENT', `No such file or directory: ${normalized}`)
       if (child.kind === 'directory') return dirAttr()
-      try {
-        return fileAttrFromFile(await child.getFile())
-      } catch (err) {
-        throw toFsError(err, normalized)
-      }
+      return hostFileAttr(child, normalized)
     },
 
     async readdir(path: string): Promise<FsDirEntry[]> {
@@ -370,62 +464,27 @@ export function createFsaaHandleFs(
       if (!child) throw new FsError('ENOENT', `No such file: ${normalized}`)
       if (child.kind === 'directory') throw new FsError('EISDIR', `Is a directory: ${normalized}`)
 
-      if (!flags.write) {
-        return {
-          async read(offset: number, length: number): Promise<Uint8Array> {
-            if (offset < 0 || length < 0) {
-              throw new FsError('EINVAL', `Invalid read range on ${normalized}`)
-            }
-            try {
-              const file = await child.getFile()
-              if (offset >= file.size || length === 0) return new Uint8Array(0)
-              const end = Math.min(file.size, offset + length)
-              return new Uint8Array(await file.slice(offset, end).arrayBuffer())
-            } catch (err) {
-              throw toFsError(err, normalized)
-            }
-          },
-          async getattr(): Promise<FsAttr> {
-            try {
-              return fileAttrFromFile(await child.getFile())
-            } catch (err) {
-              throw toFsError(err, normalized)
-            }
-          },
-          close(): void {},
-        }
-      }
+      if (!flags.write) return readerFile(acquire(normalized, false), child)
 
-      if (flags.truncate) {
-        await writeWholeFile(child, new Uint8Array(0), normalized)
-        return createWritableFsFile(
-          child,
-          normalized,
-          fileMode,
-          new Uint8Array(0),
-          false,
-          Date.now(),
-          flags.append,
-        )
-      }
-
-      let file: File
-      let bytes: Uint8Array<ArrayBuffer>
+      const node = acquire(normalized, true)
       try {
-        file = await child.getFile()
-        bytes = new Uint8Array(await file.arrayBuffer())
+        if (flags.truncate) {
+          node.data = new Uint8Array(0)
+          node.mtimeMs = Date.now()
+          node.dirty = true
+        } else if (!node.data) {
+          const file = await child.getFile()
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          if (!node.data) {
+            node.data = bytes
+            node.mtimeMs = file.lastModified
+          }
+        }
       } catch (err) {
+        await closeWriter(node).catch(() => {})
         throw toFsError(err, normalized)
       }
-      return createWritableFsFile(
-        child,
-        normalized,
-        fileMode,
-        bytes,
-        false,
-        file.lastModified,
-        flags.append,
-      )
+      return writerFile(node, flags.append)
     },
 
     async create(path: string, _mode: number): Promise<FsFile> {
@@ -437,15 +496,19 @@ export function createFsaaHandleFs(
       const existing = await findChild(parent, name, normalized)
       if (existing) throw new FsError('EEXIST', `Already exists: ${normalized}`)
 
-      let handle: FsaaFileHandle
       try {
-        handle = await parent.getFileHandle(name, { create: true })
+        const handle = await parent.getFileHandle(name, { create: true })
         const writable = await handle.createWritable()
         await writable.close()
       } catch (err) {
         throw toFsError(err, normalized)
       }
-      return createWritableFsFile(handle, normalized, fileMode, new Uint8Array(0), false, Date.now(), false)
+      const node = acquire(normalized, true)
+      if (!node.data) {
+        node.data = new Uint8Array(0)
+        node.mtimeMs = Date.now()
+      }
+      return writerFile(node, false)
     },
 
     async mkdir(path: string, _mode: number): Promise<void> {
@@ -491,6 +554,7 @@ export function createFsaaHandleFs(
       } catch (err) {
         throw toFsError(err, normalized)
       }
+      forget(normalized)
     },
 
     async rename(from: string, to: string): Promise<void> {
@@ -535,6 +599,7 @@ export function createFsaaHandleFs(
             await dstParent.removeEntry(dstName)
           }
           await src.move(dstParent, dstName)
+          moved(srcNorm.normalized, dstNorm.normalized)
           return
         } catch (err) {
           const nameErr = domErrorName(err)
@@ -551,6 +616,7 @@ export function createFsaaHandleFs(
       } catch (err) {
         throw toFsError(err, dstNorm.normalized)
       }
+      moved(srcNorm.normalized, dstNorm.normalized)
     },
 
     async setattr(path: string, attr: FsSetAttr): Promise<void> {
@@ -558,6 +624,8 @@ export function createFsaaHandleFs(
       if (attr.size === undefined) return
       if (readOnly) throw new FsError('EROFS', `Read-only mount: ${normalized}`)
       if (parts.length === 0) throw new FsError('EISDIR', normalized)
+      const node = nodes.get(normalized)
+      if (node?.data) return truncateNode(node, attr.size)
       const parent = await resolveDirParts(root, parts.slice(0, -1))
       const target = await findChild(parent, parts[parts.length - 1]!, normalized)
       if (!target) throw new FsError('ENOENT', `No such file or directory: ${normalized}`)
@@ -569,6 +637,11 @@ export function createFsaaHandleFs(
       } catch (err) {
         throw toFsError(err, normalized)
       }
+    },
+
+    async close(): Promise<void> {
+      for (const node of nodes.values()) await save(node).catch(() => {})
+      nodes.clear()
     },
   }
 }
