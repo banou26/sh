@@ -132,14 +132,17 @@ const fileEntry = (name: string, content = name): FakeFileEntry => ({
   file: (ok) => ok(new File([content], name)),
 })
 
-const dirEntry = (name: string, children: FakeEntry[]): FakeDirEntry => ({
+const unreadable = (name: string): Error => new DOMException(`${name} could not be read`, 'NotReadableError')
+
+const dirEntry = (name: string, children: FakeEntry[] | 'unreadable'): FakeDirEntry => ({
   name,
   isFile: false,
   isDirectory: true,
   createReader: () => {
     let batch = children
     return {
-      readEntries: (ok) => {
+      readEntries: (ok, fail) => {
+        if (batch === 'unreadable') return fail(unreadable(name))
         const out = batch
         batch = []
         ok(out)
@@ -262,5 +265,21 @@ describe('drag and drop upload', () => {
     expect(fs.readText('/z.txt')).toBe('z.txt')
     expect(fs.readText('/build')).toBe('a file')
     expect(calls).not.toContain('fs:write /build/x.txt')
+  })
+
+  it('skips an entry it cannot read and uploads the rest of the drop', async () => {
+    const fs = new MemoryFs()
+    serveWorkspace(fs)
+    const app = await loadMain()
+    app.ready()
+
+    const gone: FakeFileEntry = { ...fileEntry('gone.txt'), file: (_ok, fail) => fail(unreadable('gone.txt')) }
+    app.dropEntries([fileEntry('good.txt'), dirEntry('locked', 'unreadable'), dirEntry('proj', [fileEntry('a.txt'), gone])])
+
+    await vi.waitFor(() => expect(app.toast.textContent).toMatch(/^Uploaded /))
+    expect(app.toast.textContent).toBe('Uploaded 2 file(s), skipped locked, proj/gone.txt')
+    expect(fs.readText('/good.txt')).toBe('good.txt')
+    expect(fs.readText('/proj/a.txt')).toBe('a.txt')
+    expect(fs.exists('/locked')).toBe(false)
   })
 })

@@ -37,6 +37,11 @@ export interface RecordedDownload {
 
 type DroppedEntryItem = { kind: 'dir'; relPath: string } | { kind: 'file'; relPath: string; file: File }
 
+interface DroppedEntries {
+  items: DroppedEntryItem[]
+  skipped: string[]
+}
+
 type DirectoryPickerFn = (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FsaaDirectoryHandle>
 
 const terminalWrapEl = document.getElementById('terminal-wrap') as HTMLElement
@@ -177,49 +182,48 @@ function readAllDirEntries(dirEntry: FileSystemDirectoryEntry): Promise<FileSyst
   })
 }
 
-async function walkFsEntry(entry: FileSystemEntry, prefix: string, out: DroppedEntryItem[]): Promise<void> {
+async function walkFsEntry(entry: FileSystemEntry, prefix: string, drop: DroppedEntries): Promise<void> {
   if (!isSafeSegment(entry.name)) return
   const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
-  if (entry.isFile) {
-    const file = await readEntryFile(entry as FileSystemFileEntry)
-    out.push({ kind: 'file', relPath, file })
-    return
-  }
-  if (entry.isDirectory) {
-    out.push({ kind: 'dir', relPath })
-    const children = await readAllDirEntries(entry as FileSystemDirectoryEntry)
-    for (const child of children) {
-      await walkFsEntry(child, relPath, out)
+  try {
+    if (entry.isFile) {
+      drop.items.push({ kind: 'file', relPath, file: await readEntryFile(entry as FileSystemFileEntry) })
+    } else if (entry.isDirectory) {
+      const children = await readAllDirEntries(entry as FileSystemDirectoryEntry)
+      drop.items.push({ kind: 'dir', relPath })
+      for (const child of children) {
+        await walkFsEntry(child, relPath, drop)
+      }
     }
+  } catch {
+    drop.skipped.push(relPath)
   }
 }
 
-async function collectDroppedEntries(dt: DataTransfer): Promise<DroppedEntryItem[]> {
+async function collectDroppedEntries(dt: DataTransfer): Promise<DroppedEntries> {
   // Capture DataTransfer items/files synchronously before any async read clears them.
   const entries = Array.from(dt.items ?? [])
     .map((item) => item.webkitGetAsEntry?.() ?? null)
     .filter((entry): entry is FileSystemEntry => entry !== null)
   const fallbackFiles = Array.from(dt.files ?? [])
 
-  const out: DroppedEntryItem[] = []
-  if (entries.length > 0) {
-    for (const entry of entries) {
-      await walkFsEntry(entry, '', out)
-    }
+  const drop: DroppedEntries = { items: [], skipped: [] }
+  for (const entry of entries) {
+    await walkFsEntry(entry, '', drop)
   }
-  if (out.length === 0 && fallbackFiles.length > 0) {
+  if (entries.length === 0) {
     for (const file of fallbackFiles) {
       if (!isSafeSegment(file.name)) continue
-      out.push({ kind: 'file', relPath: file.name, file })
+      drop.items.push({ kind: 'file', relPath: file.name, file })
     }
   }
-  return out
+  return drop
 }
 
-async function uploadDroppedItems(items: DroppedEntryItem[]): Promise<void> {
+async function uploadDroppedItems({ items, skipped }: DroppedEntries): Promise<void> {
   const fileCount = items.filter((item) => item.kind === 'file').length
   const totalOps = items.length
-  if (totalOps === 0) return
+  if (totalOps === 0 && skipped.length === 0) return
 
   showToast(`Uploading ${fileCount || totalOps} item(s) to ${MOUNT_ROOT}/...`, { persistMs: 0 })
   try {
@@ -228,7 +232,6 @@ async function uploadDroppedItems(items: DroppedEntryItem[]): Promise<void> {
     showToast(`Upload failed: ${err instanceof Error ? err.message : String(err)}`, { error: true })
     return
   }
-  const skipped: string[] = []
   let uploadedFiles = 0
   for (const item of items) {
     if (skipped.some((path) => item.relPath.startsWith(`${path}/`))) continue
@@ -695,7 +698,7 @@ window.addEventListener('drop', (ev) => {
   if (!ev.dataTransfer) return
   if (hasFileTransfer(ev)) {
     ev.preventDefault()
-    void collectDroppedEntries(ev.dataTransfer).then((items) => uploadDroppedItems(items))
+    void collectDroppedEntries(ev.dataTransfer).then(uploadDroppedItems)
     return
   }
   if (ev.target instanceof Node && terminalWrapEl.contains(ev.target)) {
