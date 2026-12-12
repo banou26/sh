@@ -392,6 +392,17 @@ describe('fsaa-fs', () => {
     }
   })
 
+  it('truncates by path through the buffer of an open writer', async () => {
+    const root = new MemoryFakeDir('trunc')
+    root.children.set('t.txt', new MemoryFakeFile('t.txt', root, '0123456789\n'))
+    const fs = createFsaaHandleFs(root)
+    const writer = await fs.open('/t.txt', { read: true, write: true, truncate: false, append: true })
+    await writer.write!(0, new TextEncoder().encode('x\n'))
+    await fs.setattr!('/t.txt', { size: 0 })
+    await writer.close?.()
+    expect(hostText(root, 't.txt')).toBe('')
+  })
+
   it('refuses file sizes the page cannot hold', async () => {
     const root = new MemoryFakeDir('big')
     const huge = Object.assign(new MemoryFakeFile('huge.log', root), {
