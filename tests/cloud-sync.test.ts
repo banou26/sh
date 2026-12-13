@@ -1127,6 +1127,8 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
         ...cloud.port(),
         writeManifest: async () => {
           writes++
+          // A broken bound still ends: the 11th write fails another way.
+          if (writes > 10) throw new Error('too many writes')
           throw Object.assign(new Error('Concurrent update, retry'), { code: 'FKN_STORAGE_CONFLICT' })
         },
       }
