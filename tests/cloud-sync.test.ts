@@ -786,25 +786,35 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
     bigLocal.engine.dispose()
   })
 
-  it('keeps and uploads the local files again when the account data is deleted', async () => {
+  it('keeps each account to its own files after a switch made while sh was closed', async () => {
     const cloud = new FakeCloudStore()
     const dev = await makeDevice()
-    dev.memFs.writeFile('/keep.txt', 'keep', { mode: 0o644 })
-    const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
-    await ctrl.start()
-    expect(dev.engine.getManifestSnapshot().workspaceId).toBeDefined()
+    const reopen = async (account: string): Promise<CloudSyncController> => {
+      // No account change event reaches a page that loads after the switch.
+      cloud.accountName = account
+      const ctrl = createCloudSyncController(cloud.port(), dev.bridge)
+      await ctrl.start()
+      return ctrl
+    }
+    const remotePaths = (account: string): string[] =>
+      Object.keys(parseManifestBytes(cloud.filesByAccount.get(account)!.get('sh/meta.json')!).entries)
 
-    cloud.currentFiles().clear()
-    await ctrl.syncNow()
+    dev.memFs.writeFile('/alice-private.txt', 'alice', { mode: 0o600 })
+    const asAlice = await reopen('alice')
+    asAlice.stop()
+    const asBob = await reopen('bob')
+    expect(remotePaths('bob')).not.toContain('/alice-private.txt')
+    expect(cloud.filesByAccount.get('bob')!.size).toBe(1)
+    dev.memFs.writeFile('/bob.txt', 'bob', { mode: 0o644 })
+    await asBob.syncNow()
+    asBob.stop()
+    const asAliceAgain = await reopen('alice')
 
-    expect(ctrl.getState().status).toBe('synced')
-    expect(dev.memFs.readText('/keep.txt')).toBe('keep')
-    const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
-    const entry = remote.entries['/keep.txt']
-    if (entry?.type !== 'file') throw new Error('expected /keep.txt in the cloud')
-    expect(cloud.currentFiles().has(entry.blobKey)).toBe(true)
+    expect(remotePaths('alice')).not.toContain('/bob.txt')
+    expect(dev.memFs.exists('/bob.txt')).toBe(false)
+    expect(dev.memFs.readText('/alice-private.txt')).toBe('alice')
 
-    ctrl.stop()
+    asAliceAgain.stop()
     dev.engine.dispose()
   })
 

@@ -157,16 +157,22 @@ const manifestsHaveSameEntries = (a: PersistedManifest, b: PersistedManifest): b
   return true
 }
 
-// A missing or foreign remote workspace without an observed switch is a concurrent first sync or deleted account data,
-// so the local files merge into it rather than being replaced by it.
 const shouldReplaceWorkspace = (
   localManifest: PersistedManifest,
   remote: PersistedManifest | null,
   accountSwitched: boolean,
-): boolean =>
-  accountSwitched &&
-  localManifest.workspaceId !== undefined &&
-  remote?.workspaceId !== localManifest.workspaceId
+): boolean => {
+  if (localManifest.workspaceId === undefined) {
+    return false
+  }
+  if (!remote) {
+    return true
+  }
+  if (remote.workspaceId !== undefined) {
+    return remote.workspaceId !== localManifest.workspaceId
+  }
+  return accountSwitched
+}
 
 const formatSyncWarning = (
   oversizedCount: number,
