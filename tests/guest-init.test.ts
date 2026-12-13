@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   buildGuestInitScript,
+  GUEST_MACHINE,
   DEFAULT_SYSCTL_CONF,
   initGuestEnvironment,
   SH_TOOLS_PROFILE_SCRIPT,
@@ -119,4 +120,22 @@ describe('guest-init', () => {
       await kernel.stop().catch(() => {})
     }
   }, 60_000)
+
+  it('lets two 256 MiB processes finish in the 512 MiB guest instead of OOM-killing one', async () => {
+    const alpinePath = 'public/distros/alpine.erofs'
+    if (!existsSync(alpinePath)) return
+
+    const kernel = await createKernel({ distro: alpinePath, ...GUEST_MACHINE })
+    try {
+      const hold256 = `(n=0; while [ $n -lt 100 ]; do cat /tmp/c.bin || break; n=$((n+1)); done | dd of=/dev/null bs=256M count=1 iflag=fullblock 2>/dev/null; echo "dd=$?")`
+      const res = await kernel.exec(
+        'sh',
+        ['-c', `cat /bin/busybox /usr/lib/libcrypto.so.3 /lib/ld-musl-aarch64.so.1 > /tmp/c.bin && timeout -s KILL 60 sh -c '${hold256} & ${hold256} & wait'`],
+        { encoding: 'utf8', timeout: 90_000 },
+      )
+      expect(res.stdout.trim().split('\n').sort()).toEqual(['dd=0', 'dd=0'])
+    } finally {
+      await kernel.stop().catch(() => {})
+    }
+  }, 120_000)
 })

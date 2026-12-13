@@ -14,6 +14,7 @@ vi.mock('unkernel/web', async () => {
   }
 })
 vi.mock('../src/guest-init.ts', () => ({
+  GUEST_MACHINE: { memoryMiB: 512, zram: true },
   fetchGuestBootstrapAssets: async () => null,
   initGuestEnvironment: async () => {},
 }))

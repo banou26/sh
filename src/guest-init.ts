@@ -1,5 +1,12 @@
 import type { KernelInstance } from 'unkernel/web'
 
+/**
+ * The guest machine. zram (lz4 swap inside the 512 MiB) measured as free in Chromium, WebKit and Firefox and lets a
+ * job a little over free memory finish instead of being OOM-killed. A second CPU stays off: it slowed single-threaded
+ * commands by 6 to 25% (2026-12-13).
+ */
+export const GUEST_MACHINE = { memoryMiB: 512, zram: true } as const
+
 const BUSYBOX_SUID_APK_URL = '/distros/busybox-suid.apk'
 const GUEST_TMP_APK_PATH = '/tmp/.sh-busybox-suid.apk'
 const DEFAULT_GUEST_INIT_TIMEOUT_MS = 10_000

@@ -1,7 +1,7 @@
 import './node-shims.ts'
 import { checkSupport, createKernel, MemoryFs, type KernelInstance, type Pty } from 'unkernel/web'
 
-import { fetchGuestBootstrapAssets, initGuestEnvironment } from './guest-init.ts'
+import { fetchGuestBootstrapAssets, GUEST_MACHINE, initGuestEnvironment } from './guest-init.ts'
 import { createHostTools, WORKSPACE_MOUNT_PATH, type HostToolsBridge } from './host-tools.ts'
 import { hasOverlongName, normalizePath } from './manifest.ts'
 import { createFknNetStack, warmFknDataPlane } from './net-fkn.ts'
@@ -158,7 +158,7 @@ async function bootVm(): Promise<void> {
         [WORKSPACE_MOUNT_PATH]: memFs,
       },
       commands: hostTools.commands,
-      memoryMiB: 512,
+      ...GUEST_MACHINE,
       consoleSize: ptySize,
       log,
       onProgress: (p) => {
