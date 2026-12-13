@@ -733,19 +733,22 @@ async function testPlaywrightEngine(name, browserType, launchOpts, baseUrl) {
     viewport: { width: 1280, height: 800 },
   })
   try {
-    const page = context.pages()[0] ?? (await context.newPage())
     const pageErrors = []
     const consoleErrors = []
-    page.on('pageerror', (e) => {
-      pageErrors.push(e.message)
-      console.error(`[${name} pageerror]`, e.message)
-    })
-    page.on('console', (m) => {
-      if (m.type() === 'error') {
-        consoleErrors.push(m.text())
-        console.error(`[${name} console.error]`, m.text())
-      }
-    })
+    const watch = (p) => {
+      p.on('pageerror', (e) => {
+        pageErrors.push(e.message)
+        console.error(`[${name} pageerror]`, e.message)
+      })
+      p.on('console', (m) => {
+        if (m.type() === 'error') {
+          consoleErrors.push(m.text())
+          console.error(`[${name} console.error]`, m.text())
+        }
+      })
+      return p
+    }
+    let page = watch(context.pages()[0] ?? (await context.newPage()))
 
     console.error(`[verify] ${name}: goto`)
     await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
@@ -769,8 +772,13 @@ async function testPlaywrightEngine(name, browserType, launchOpts, baseUrl) {
     console.error(`[verify] ${name}: flushing OPFS`)
     await page.evaluate(async () => await window.__shSpike.flushFs())
 
-    console.error(`[verify] ${name}: reloading page`)
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    // A fresh tab in the same profile, not page.reload(): Playwright's Firefox (1.64.1 with Firefox 157) never sees the
+    // reload of a cross-origin-isolated page on 127.0.0.1 commit, although Firefox reloads it.
+    console.error(`[verify] ${name}: reopening the page in a new tab`)
+    const next = watch(await context.newPage())
+    await page.close()
+    page = next
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
     const reboot = await waitForBootAndPrompt(page)
     console.error(`[verify] ${name}: checking persisted file after reload`)
     const afterReload = await page.evaluate(async () => {
