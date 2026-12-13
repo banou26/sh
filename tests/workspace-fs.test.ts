@@ -1,5 +1,5 @@
 import { MemoryFs } from 'unkernel/web'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createCloudBlobKey, sha256Hex, type PersistedManifest } from '../src/manifest.ts'
 import { OpfsStore, type ManifestReadResult, type WorkspaceBlobStore } from '../src/opfs-store.ts'
