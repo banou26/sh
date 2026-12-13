@@ -841,15 +841,15 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
       const syncX = createCloudSyncController(portX, devX.bridge)
 
       await syncX.start()
-      await syncY.syncNow()
-      await syncX.syncNow()
 
-      expect(syncY.getState().status).toBe('synced')
-      expect(devY.memFs.readText('/y.txt')).toBe('from y')
+      expect(syncX.getState().status).toBe('synced')
       expect(devX.memFs.readText('/y.txt')).toBe('from y')
       expect(devX.memFs.readText('/x.txt')).toBe('from x')
       const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
       expect(Object.keys(remote.entries).sort()).toEqual(['/hello.txt', '/x.txt', '/y.txt'])
+      await syncY.syncNow()
+      expect(devY.memFs.readText('/x.txt')).toBe('from x')
+      expect(devY.memFs.readText('/y.txt')).toBe('from y')
 
       syncX.stop()
       syncY.stop()
