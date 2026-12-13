@@ -955,18 +955,28 @@ describe('createCloudSyncController with real WorkspaceEngine', () => {
       dev.bridge,
     )
     await ctrl.start()
-    for (let pass = 0; pass < 3; pass++) await ctrl.syncNow()
+    const second = await makeDevice()
+    const secondCtrl = createCloudSyncController(cloud.port(), second.bridge)
+    await secondCtrl.start()
+    for (let pass = 0; pass < 3; pass++) {
+      await ctrl.syncNow()
+      await secondCtrl.syncNow()
+    }
     const writesBeforeLastPass = writes
     await ctrl.syncNow()
 
-    expect(dev.memFs.exists('/hello.txt')).toBe(false)
-    expect(dev.memFs.readText('/notes.txt')).toBe('notes')
+    for (const device of [dev, second]) {
+      expect(device.memFs.exists('/hello.txt')).toBe(false)
+      expect(device.memFs.readText('/notes.txt')).toBe('notes')
+    }
     const remote = parseManifestBytes(cloud.currentFiles().get('sh/meta.json')!)
     expect(remote.entries['/hello.txt']?.type).not.toBe('file')
     expect(writes).toBe(writesBeforeLastPass)
 
     ctrl.stop()
+    secondCtrl.stop()
     dev.engine.dispose()
+    second.engine.dispose()
   })
 
   it('reports a remote file whose blob is missing', async () => {

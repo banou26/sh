@@ -263,9 +263,9 @@ export const mergeManifests = (
     const r = remote.entries[path]
     if (l && r) entries[path] = { ...pickWinner(l, r) }
     // A fresh browser's untouched seed stays out of a workspace that already exists: its absence there can be a
-    // delete whose tombstone has expired.
+    // delete whose tombstone has expired. The tombstone is one tick newer, because a tie goes to the live seed.
     else if (l?.type === 'file' && l.updatedAt === DEFAULT_SEED_TIMESTAMP && remote.workspaceId !== undefined) {
-      entries[path] = { type: 'deleted', deletedAt: DEFAULT_SEED_TIMESTAMP }
+      entries[path] = { type: 'deleted', deletedAt: DEFAULT_SEED_TIMESTAMP + 1 }
     } else if (l) entries[path] = { ...l }
     else if (r) entries[path] = { ...r }
   }
