@@ -34,15 +34,6 @@ type LiveNode =
 const stampForNode = (node: { ino: number | bigint; version: number }, sha256: string): string =>
   `${node.ino}:${node.version}:${sha256}`
 
-const manifestsEquivalent = (a: PersistedManifest, b: PersistedManifest): boolean => {
-  if (a.workspaceId !== b.workspaceId) return false
-  const keys = new Set([...Object.keys(a.entries), ...Object.keys(b.entries)])
-  for (const k of keys) {
-    if (!entriesEqual(a.entries[k], b.entries[k])) return false
-  }
-  return true
-}
-
 export interface WorkspaceEngineOptions {
   onPersisted?: (revision: number) => void
   onChanged?: (change: MemoryFsChange) => void
@@ -540,7 +531,9 @@ export function createWorkspaceEngine(
           false,
         )
       }
-      if (!localChanged && manifestsEquivalent(nextManifest, diskOk.manifest)) {
+      // Without a change of its own a tab never commits: two tabs that disagree on a blob (one keeps the entry, the
+      // other drops it) would otherwise answer each other's commits forever.
+      if (!localChanged) {
         currentManifest = nextManifest
         lastOpfsGen = diskOk.gen
         manifestRevision++

@@ -219,6 +219,33 @@ describe('OpfsStore two-slot rotation and corruption handling', () => {
     tabB.dispose()
   })
 
+  it('answers another tab commit without a commit of its own when the tabs disagree on a blob', async () => {
+    const storageRoot = new InMemoryDirHandle()
+    useInMemoryOpfs(storageRoot)
+    const memA = new MemoryFs()
+    const tabA = createWorkspaceEngine(memA, new OpfsStore())
+    await tabA.hydrate()
+    memA.writeFile('/x.txt', 'xxxx', { mode: 0o644 })
+    await tabA.flush()
+    const blobs = storageRoot.dirs.get('sh-v1')!.dirs.get('blobs')!
+    blobs.files.get(await sha256Hex(new TextEncoder().encode('xxxx')))!.bytes = new TextEncoder().encode('yyyy')
+    const memB = new MemoryFs()
+    const tabB = createWorkspaceEngine(memB, new OpfsStore())
+    await tabB.hydrate()
+    expect(memB.exists('/x.txt')).toBe(false)
+
+    const commits = vi.spyOn(OpfsStore.prototype, 'writeManifest')
+    memB.writeFile('/b.txt', 'b', { mode: 0o644 })
+    await tabB.flush()
+    for (let i = 0; i < 50 && !memA.exists('/b.txt'); i++) await new Promise((r) => setTimeout(r, 10))
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 10))
+    tabA.dispose()
+    tabB.dispose()
+
+    expect(memA.readText('/b.txt')).toBe('b')
+    expect(commits).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps a committed blob when a copy of its file is persisted and the tab dies mid-write', async () => {
     const storageRoot = new InMemoryDirHandle()
     useInMemoryOpfs(storageRoot)
