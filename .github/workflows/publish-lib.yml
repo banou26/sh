@@ -87,6 +87,8 @@ jobs:
     needs: check
     if: needs.check.outputs.changed == 'true'
     runs-on: ubuntu-24.04
+    # only main may use it, and it holds FKN_RELEASE_KEY
+    environment: release
     timeout-minutes: 45
     permissions:
       id-token: write
