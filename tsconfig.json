@@ -13,5 +13,5 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src", "scripts", "tests", "vite.config.ts", "vite.package.config.ts"]
+  "include": ["src", "scripts", "tests", "vite.config.ts"]
 }

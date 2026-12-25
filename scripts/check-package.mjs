@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
@@ -22,8 +22,11 @@ check(pkg.homepage === 'https://sh.fkn.app', `package.json homepage is ${pkg.hom
 check(pkg.publishConfig?.access === 'public', 'package.json publishConfig.access is not public')
 check(!('dependencies' in pkg), 'package.json must not declare runtime dependencies')
 check(
-  Array.isArray(pkg.keywords) && pkg.keywords.includes('fkn') && pkg.keywords.includes('fkn-type:app'),
-  'package.json keywords must include fkn and fkn-type:app',
+  Array.isArray(pkg.keywords) &&
+    pkg.keywords.includes('fkn') &&
+    pkg.keywords.includes('fkn-type:app') &&
+    pkg.keywords.includes('fkn-extra:page-view@1'),
+  'package.json keywords must include fkn, fkn-type:app, and fkn-extra:page-view@1',
 )
 
 check(
@@ -32,6 +35,14 @@ check(
 )
 check(pkg.fkn?.signed === true, 'package.json fkn.signed must be true')
 check(pkg.fkn?.url === 'https://sh.fkn.app/', `package.json fkn.url is ${pkg.fkn?.url}`)
+check(
+  Array.isArray(pkg.fkn?.embed) && pkg.fkn.embed.includes('*'),
+  'package.json fkn.embed must include "*"',
+)
+check(
+  Array.isArray(pkg.fkn?.protocols) && pkg.fkn.protocols.includes('page-view@1'),
+  'package.json fkn.protocols must include "page-view@1"',
+)
 check(
   Array.isArray(pkg.fkn?.network) && pkg.fkn.network.includes('<all_urls>'),
   'package.json fkn.network must include "<all_urls>"',
@@ -44,10 +55,36 @@ check(
 )
 const art = [pkg.fkn?.background, pkg.fkn?.cover, ...screenshots].filter((path) => typeof path === 'string')
 
+const assetsDir = join(root, 'dist/assets')
+const assetFiles = existsSync(assetsDir) ? readdirSync(assetsDir).sort() : []
+const kernelChunks = assetFiles.filter((name) => /^kernel-\d+\.bin$/.test(name))
+const alpineChunks = assetFiles.filter((name) => /^alpine-\d+\.bin$/.test(name))
+const hasBusyboxApk = assetFiles.includes('busybox-suid.apk')
+
+check(kernelChunks.length > 0, 'dist/assets/kernel-*.bin chunks are missing')
+check(alpineChunks.length > 0, 'dist/assets/alpine-*.bin chunks are missing')
+
+for (const name of [...kernelChunks, ...alpineChunks]) {
+  const bytes = size(`dist/assets/${name}`)
+  check(bytes > 0 && bytes <= 1024 * 1024, `dist/assets/${name} is ${bytes} bytes, expected 1..1048576`)
+}
+
+if (kernelChunks.length > 0) {
+  const kernelBuf = Buffer.concat(kernelChunks.map((name) => readFileSync(join(assetsDir, name))))
+  check(WebAssembly.validate(kernelBuf), 'reassembled dist/assets/kernel-*.bin failed WebAssembly.validate()')
+  check(kernelBuf.includes('metatimeout=0x0a'), 'reassembled kernel is missing metatimeout=0x0a patch')
+  check(!kernelBuf.includes('metatimeout=1000'), 'reassembled kernel still contains unpatched metatimeout=1000')
+}
+
 const EXPECTED = [
   'LICENSE',
   'README.md',
+  'dist/LICENSES.txt',
   'dist/index.js',
+  'dist/vm.worker.js',
+  ...kernelChunks.map((name) => `dist/assets/${name}`),
+  ...alpineChunks.map((name) => `dist/assets/${name}`),
+  ...(hasBusyboxApk ? ['dist/assets/busybox-suid.apk'] : []),
   ...(signed ? ['fkn.json'] : []),
   'package.json',
   'public/icons/sh-192.png',
@@ -57,17 +94,28 @@ const EXPECTED = [
   ...art,
 ].sort()
 
+const STATIC_MODULE_SYNTAX_RE =
+  /(?:^|[\r\n;])\s*(?:import\s+(?:[\w*{]|['"])|export\s+(?:\{|default\b|const\b|let\b|var\b|function\b|async\b|class\b|\*))/
+
 const entry = read('dist/index.js')
 check(entry.trim() !== '', 'dist/index.js is missing or empty: run npm run build:package')
-check(size('dist/index.js') > 0 && size('dist/index.js') < 4096, `dist/index.js is ${size('dist/index.js')} bytes, expected < 4096`)
-for (const [pattern, what] of [
-  [/\bimport\s*[\w${*"'`]/, 'a static import'],
-  [/\bexport\b/, 'an export statement'],
-  [/\bimport\s*\(/, 'a dynamic import()'],
-  [/\bnew URL\(/, 'a new URL('],
-]) check(!pattern.test(entry), `dist/index.js contains ${what}`)
-check(!entry.includes('@fkn/lib'), 'dist/index.js names @fkn/lib')
+check(size('dist/index.js') > 0 && size('dist/index.js') < 2 * 1024 * 1024, `dist/index.js is ${size('dist/index.js')} bytes, expected < 2 MiB`)
+check(!STATIC_MODULE_SYNTAX_RE.test(entry), 'dist/index.js contains a static import or export statement')
+check(entry.includes('page-view@1'), 'dist/index.js must advertise page-view@1')
 check(entry.includes('https://sh.fkn.app/'), 'dist/index.js must link to https://sh.fkn.app/')
+
+const workerCode = read('dist/vm.worker.js')
+check(workerCode.trim() !== '', 'dist/vm.worker.js is missing or empty')
+check(
+  size('dist/vm.worker.js') > 0 && size('dist/vm.worker.js') < 4 * 1024 * 1024,
+  `dist/vm.worker.js is ${size('dist/vm.worker.js')} bytes, expected < 4 MiB`,
+)
+check(!STATIC_MODULE_SYNTAX_RE.test(workerCode), 'dist/vm.worker.js contains a static import or export statement')
+
+check(size('dist/LICENSES.txt') > 0, 'dist/LICENSES.txt is missing or empty')
+if (signed) {
+  check(size('fkn.json') > 0 && size('fkn.json') <= 16384, `fkn.json is ${size('fkn.json')} bytes, expected 1..16384`)
+}
 
 const rawPack = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8' })
 const parsedPack = JSON.parse(rawPack)
@@ -116,7 +164,16 @@ for (const path of [
   'package.json',
   'public/sh.webmanifest',
   'public/sh.svg',
+  'src/page-folder.ts',
+  'src/terminal-theme.ts',
+  'src/package/agreement.ts',
+  'src/package/keys.ts',
+  'src/package/protocol.ts',
+  'src/package/vm.worker.ts',
   'src/package/index.ts',
+  'scripts/build-package.mjs',
+  'scripts/unkernel-patch.mjs',
+  'scripts/unkernel-linux.patch',
   '.github/workflows/test.yml',
   '.github/workflows/publish-lib.yml',
 ]) {

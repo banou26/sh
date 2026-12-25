@@ -12,6 +12,7 @@
   "keywords": [
     "fkn",
     "fkn-type:app",
+    "fkn-extra:page-view@1",
     "linux",
     "shell",
     "terminal"
@@ -20,6 +21,12 @@
     "app": "fkn:app:1ch3kkqo3mzjevkmrmvszflllyhmvgupsaezpyafnosvn5meprgba",
     "signed": true,
     "url": "https://sh.fkn.app/",
+    "embed": [
+      "*"
+    ],
+    "protocols": [
+      "page-view@1"
+    ],
     "network": [
       "<all_urls>"
     ],
@@ -34,7 +41,7 @@
   },
   "main": "dist/index.js",
   "files": [
-    "dist/index.js",
+    "dist",
     "fkn.json",
     "public/sh.webmanifest",
     "public/sh.svg",
@@ -49,7 +56,7 @@
     "fetch-distro": "node scripts/fetch-distro.mjs",
     "dev": "vite --host 127.0.0.1 --port 4590",
     "build": "npm run fetch-distro && vite build",
-    "build:package": "vite build -c vite.package.config.ts",
+    "build:package": "node scripts/build-package.mjs",
     "prepack": "npm run build:package && node scripts/check-package.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4590 --strictPort",
     "typecheck": "tsc --noEmit",

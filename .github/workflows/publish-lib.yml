@@ -62,6 +62,10 @@ jobs:
         if: steps.decide.outputs.changed == 'true'
         run: npm ci
 
+      - name: Fetch the Alpine image for tests and package
+        if: steps.decide.outputs.changed == 'true'
+        run: npm run fetch-distro
+
       - name: Typecheck
         if: steps.decide.outputs.changed == 'true'
         run: npm run typecheck
@@ -79,7 +83,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-entry
-          path: dist/index.js
+          path: dist
           if-no-files-found: error
           retention-days: 1
 
@@ -136,7 +140,7 @@ jobs:
       - name: Sign the package in place
         env:
           FKN_RELEASE_KEY: ${{ secrets.FKN_RELEASE_KEY }}
-        run: npx --yes @fkn/sign@0.0.19 release . --npm --list "$RUNNER_TEMP/fkn-keys.json"
+        run: npx --yes @fkn/sign@0.0.24 release . --npm --list "$RUNNER_TEMP/fkn-keys.json"
 
       - name: Verify the artifact before it leaves the runner
         env:
@@ -192,7 +196,7 @@ jobs:
         run: |
           for attempt in $(seq 1 40); do
             set +e
-            npx --yes @fkn/sign@0.0.19 verify "npm:@banou/sh@$VERSION" --list "$RUNNER_TEMP/fkn-keys.json"
+            npx --yes @fkn/sign@0.0.24 verify "npm:@banou/sh@$VERSION" --list "$RUNNER_TEMP/fkn-keys.json"
             CODE=$?
             set -e
             if [ "$CODE" = "0" ]; then exit 0; fi

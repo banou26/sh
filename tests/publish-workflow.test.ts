@@ -83,4 +83,14 @@ describe('publish-lib workflow', () => {
     expect(jobRuns(jobIf('tag'), { check, publish: { result: 'failure', outputs: {} } })).toBe(false)
     expect(jobRuns(jobIf('tag'), { check, publish: { result: 'skipped', outputs: {} } })).toBe(false)
   })
+
+  it('fetches distro, uploads all of dist, uses release environment, and pins @fkn/sign@0.0.24', () => {
+    const raw = workflow.join('\n')
+    expect(raw).toContain('run: npm run fetch-distro')
+    expect(raw).toContain('path: dist\n')
+    expect(raw).toContain('environment: release')
+    expect(raw).toContain('@fkn/sign@0.0.24 release')
+    expect(raw).toContain('@fkn/sign@0.0.24 verify')
+    expect(raw).not.toContain('@fkn/sign@0.0.19')
+  })
 })

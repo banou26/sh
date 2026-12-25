@@ -7,6 +7,8 @@ import type { Plugin } from 'vite'
 import { defineConfig } from 'vite'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
 
+import { patchUnkernel } from './scripts/unkernel-patch.mjs'
+
 const coiHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -140,6 +142,15 @@ const applyHeadersOnWriteHead = (res: ServerResponse, extra: Record<string, stri
 }
 
 const shPlugins = (): Plugin[] => [
+  {
+    name: 'sh-unkernel-patch',
+    buildStart() {
+      patchUnkernel()
+    },
+    configureServer() {
+      patchUnkernel()
+    },
+  },
   {
     name: 'sh-broker-frame',
     transformIndexHtml: () => [{ tag: 'script', children: brokerFrameScript, injectTo: 'body-prepend' }],

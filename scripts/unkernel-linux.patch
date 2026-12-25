@@ -1,0 +1,48 @@
+Changes applied by sh to the Linux kernel of unkernel 0.3.0-261211-8c60aa6 (Linux 7.3.8 with the patches of https://github.com/pithings/unkernel).
+Linux is under the GPL, version 2, and so is this patch. scripts/unkernel-patch.mjs applies these changes to the compiled unkernel.wasm module.
+
+1. Zero bytes after O_APPEND or host-side extension on a 9p mount (APP-2265):
+   - In netfs_unbuffered_write_iter, load iocb->ki_pos after generic_write_checks, file_remove_privs, file_update_time, and netfs_clear_stale_isize so the page dropped is at the appended offset (Linux commit 07ae40add02e).
+   - In netfs_read_to_pagecache, use rreq->i_size instead of umin(zero_point, rreq->i_size) so reads after a host-side file extension do not zero out newly added lines.
+
+--- a/fs/netfs/direct_write.c
++++ b/fs/netfs/direct_write.c
+@@ netfs_unbuffered_write_iter
+ 	ret = generic_write_checks(iocb, from);
+ 	if (ret <= 0)
+ 		goto out;
++	pos = iocb->ki_pos;
++	end = pos + iov_iter_count(from) - 1;
+ 	ret = file_remove_privs(file);
+ 	if (ret < 0)
+ 		goto out;
+--- a/fs/netfs/buffered_read.c
++++ b/fs/netfs/buffered_read.c
+@@ netfs_read_to_pagecache
+ 		if (source == NETFS_DOWNLOAD_FROM_SERVER) {
+ 			unsigned long long zero_point = netfs_read_zero_point(rreq->inode);
+-			unsigned long long zp = umin(zero_point, rreq->i_size);
++			unsigned long long zp = rreq->i_size;
+ 			size_t len = subreq->len;
+
+2. Shorter 9p metadata cache timeout (APP-2266):
+   Reduce kw9p metatimeout from 1000 ms to 10 ms (0x0a) so host-side creations, removals, and truncations become visible quickly without stale negative dentries or ENODATA.
+   kw9p is part of unkernel (GPL, version 2 or later).
+
+--- a/guest/src/kw9p.c
++++ b/guest/src/kw9p.c
+@@
+-#define KW9P_OPTIONS "cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072"
++#define KW9P_OPTIONS "cache=readahead,metatimeout=0x0a,noxattr,access=client,msize=131072"
+
+3. Immediate attr_expire invalidation after 9p writes (APP-2330):
+   Clear v9fs_inode.attr_expire (offset 600 = 0x258 from struct inode in unkernel 0.3.0-261211-8c60aa6) after netfs_unbuffered_write_iter_locked so Linux refreshes mtime from the host immediately instead of keeping the guest clock second until metatimeout elapses. Only 9p uses netfs in this kernel.
+
+--- a/fs/netfs/direct_write.c
++++ b/fs/netfs/direct_write.c
+@@ netfs_unbuffered_write_iter
+ 	ret = netfs_unbuffered_write_iter_locked(iocb, from, NULL);
++	container_of(inode, struct v9fs_inode, netfs.inode)->attr_expire = 0;
+ out:
+ 	netfs_end_io_direct(inode);
+ 	return ret;
