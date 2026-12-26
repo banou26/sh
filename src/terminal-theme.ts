@@ -2,6 +2,110 @@ import type { GhosttyCell, ITheme, Terminal } from 'ghostty-web'
 
 export type ThemeMode = 'light' | 'dark'
 
+export const TERMINAL_FONT_FAMILY = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+
+const TERMINAL_BASELINE_PAD_PX = 2
+const patchedRenderers = new WeakSet<object>()
+
+interface PatchableRenderer {
+  renderScrollbar?: () => void
+  measureFont?: () => { width: number; height: number; baseline: number }
+  remeasureFont?: () => void
+  resize?: (cols: number, rows: number) => void
+  getMetrics?: () => { width: number; height: number; baseline?: number } | undefined
+}
+
+/**
+ * Patch a `ghostty-web` 0.4.0 terminal renderer in place:
+ * - Disable `renderScrollbar`, which unconditionally paints over the rightmost 14 px when scrollback > 0.
+ * - Add 2 px of headroom to `measureFont` (`height` and `baseline`) so WebKit does not clip the top row.
+ */
+export function patchTerminalRenderer(
+  term: Pick<Terminal, 'renderer' | 'cols' | 'rows'>,
+): void {
+  const renderer = term.renderer as unknown as PatchableRenderer | undefined
+  if (!renderer || typeof renderer !== 'object' || patchedRenderers.has(renderer)) return
+  patchedRenderers.add(renderer)
+
+  renderer.renderScrollbar = () => {}
+
+  if (typeof renderer.measureFont === 'function') {
+    const origMeasureFont = renderer.measureFont.bind(renderer)
+    renderer.measureFont = () => {
+      const m = origMeasureFont()
+      return {
+        width: m.width,
+        height: m.height + TERMINAL_BASELINE_PAD_PX,
+        baseline: m.baseline + TERMINAL_BASELINE_PAD_PX,
+      }
+    }
+    renderer.remeasureFont?.()
+    if (term.cols > 0 && term.rows > 0) {
+      renderer.resize?.(term.cols, term.rows)
+    }
+  }
+}
+
+/**
+ * Compute terminal grid dimensions using the container's full inner width instead of
+ * `FitAddon.proposeDimensions()` (which subtracts 15 px for the disabled scrollbar).
+ */
+export function proposeFullWidthDimensions(
+  container: HTMLElement,
+  term: Pick<Terminal, 'renderer' | 'element'>,
+): { cols: number; rows: number } | null {
+  const renderer = term.renderer as unknown as PatchableRenderer | undefined
+  const metrics = renderer?.getMetrics?.()
+  if (!metrics || metrics.width <= 0 || metrics.height <= 0) return null
+
+  const el = term.element ?? container
+  if (!el || typeof el.clientWidth !== 'number' || el.clientWidth <= 0 || el.clientHeight <= 0) {
+    return null
+  }
+  const style = window.getComputedStyle(el)
+  const padTop = Number.parseFloat(style.getPropertyValue('padding-top')) || 0
+  const padBottom = Number.parseFloat(style.getPropertyValue('padding-bottom')) || 0
+  const padLeft = Number.parseFloat(style.getPropertyValue('padding-left')) || 0
+  const padRight = Number.parseFloat(style.getPropertyValue('padding-right')) || 0
+  const availWidth = el.clientWidth - padLeft - padRight
+  const availHeight = el.clientHeight - padTop - padBottom
+  if (availWidth <= 0 || availHeight <= 0) return null
+
+  return {
+    cols: Math.max(2, Math.floor(availWidth / metrics.width)),
+    rows: Math.max(1, Math.floor(availHeight / metrics.height)),
+  }
+}
+
+/** Format a `pty:exit` summary (usually JSON `PtyEnd`) into plain text for the user. */
+export function formatShellExitMessage(summary: string): string {
+  const trimmed = summary.trim()
+  try {
+    const parsed = JSON.parse(trimmed) as { type?: unknown; code?: unknown; signal?: unknown } | null
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.type === 'exit' && typeof parsed.code === 'number') {
+        return parsed.code === 0
+          ? 'Shell exited. Press Enter to start a new one.'
+          : `Shell exited with code ${parsed.code}. Press Enter to start a new one.`
+      }
+      if (parsed.type === 'signal' && (typeof parsed.signal === 'string' || typeof parsed.signal === 'number')) {
+        return `Shell stopped by signal ${parsed.signal}. Press Enter to start a new one.`
+      }
+      if (parsed.type === 'closed') {
+        return 'Shell closed. Press Enter to start a new one.'
+      }
+      if (parsed.type === 'lost') {
+        return 'Shell connection lost. Press Enter to start a new one.'
+      }
+    }
+  } catch {
+    // Fall through to plain text summary.
+  }
+  return trimmed.length > 0
+    ? `Shell exited (${trimmed}). Press Enter to start a new one.`
+    : 'Shell exited. Press Enter to start a new one.'
+}
+
 /**
  * 18 mutually distinct, non-#000000 hex colors per theme (`background`, `foreground`, plus 16 ANSI slots)
  * so live theme switching can remap every Ghostty cell cleanly without colliding with transparent (0, 0, 0).

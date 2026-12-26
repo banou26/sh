@@ -14,6 +14,7 @@ import {
   type FsaaDirectoryHandle,
   type FsaaRpcServer,
 } from './fsaa-fs.ts'
+import { formatShellExitMessage, patchTerminalRenderer, TERMINAL_FONT_FAMILY } from './terminal-theme.ts'
 import type {
   BootTimings,
   ExecStringResult,
@@ -292,6 +293,7 @@ function showUnsupportedMessage(problems: string[]): void {
 await initGhostty()
 
 const term = new Terminal({
+  fontFamily: TERMINAL_FONT_FAMILY,
   fontSize: 14,
   cursorBlink: true,
   scrollback: 5000,
@@ -305,6 +307,7 @@ const term = new Terminal({
 const fitAddon = new FitAddon()
 term.loadAddon(fitAddon)
 term.open(terminalEl)
+patchTerminalRenderer(term)
 fitAddon.fit()
 fitAddon.observeResize()
 term.focus()
@@ -558,7 +561,7 @@ async function startSession(): Promise<void> {
         break
       case 'pty:exit':
         shellExited = true
-        term.write(`\r\n[sh] shell exited (${msg.summary}); press Enter to restart\r\n`)
+        term.write(`\r\n${formatShellExitMessage(msg.summary)}\r\n`)
         break
       case 'fs:changed':
         break

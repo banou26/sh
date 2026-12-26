@@ -137,4 +137,44 @@ describe('PageFolderFs', () => {
     expect(() => fh.setattr!({ mode: 0o600 })).toThrow(/EROFS/)
     expect(dec.decode(folder.read('/h.txt'))).toBe('host1')
   })
+
+  it('refuses removeEntry while a file has open writable handles', () => {
+    const folder = new PageFolderFs()
+    expect(folder.write('/open.md', enc.encode('initial'))).toBe(true)
+    const stamp = folder.walk().find((e) => e.path === '/open.md')!.stamp
+
+    // Read-only handles do not block removal.
+    const rd = folder.open('/open.md', { read: true, write: false, truncate: false, append: false })
+    expect(folder.removeEntry('/open.md', stamp)).toBe(true)
+    rd.close?.()
+
+    // Re-create and open two writable handles, plus test rename preserves protection.
+    expect(folder.write('/open.md', enc.encode('v1'))).toBe(true)
+    const v1Stamp = folder.walk().find((e) => e.path === '/open.md')!.stamp
+    const w1 = folder.open('/open.md', { read: true, write: true, truncate: false, append: true })
+    const w2 = folder.open('/open.md', { read: false, write: true, truncate: false, append: true })
+
+    expect(folder.removeEntry('/open.md', v1Stamp)).toBe(false)
+    folder.rename('/open.md', '/moved.md')
+    expect(folder.removeEntry('/moved.md', v1Stamp)).toBe(false)
+
+    // Calling close twice on w1 only decrements once.
+    w1.close?.()
+    w1.close?.()
+    expect(folder.removeEntry('/moved.md', v1Stamp)).toBe(false)
+
+    w2.close?.()
+    expect(folder.removeEntry('/moved.md', v1Stamp)).toBe(true)
+
+    // releaseOpenHandles clears tracking after shutdown/restart without letting stale closes drift counts.
+    const created = folder.create('/created.md', 0o644)
+    const createdStamp = folder.walk().find((e) => e.path === '/created.md')!.stamp
+    expect(folder.removeEntry('/created.md', createdStamp)).toBe(false)
+    folder.releaseOpenHandles()
+    const fresh = folder.open('/created.md', { read: true, write: true, truncate: false, append: true })
+    created.close?.()
+    expect(folder.removeEntry('/created.md', createdStamp)).toBe(false)
+    fresh.close?.()
+    expect(folder.removeEntry('/created.md', createdStamp)).toBe(true)
+  })
 })

@@ -5,9 +5,13 @@ import {
   buildThemeRemapTable,
   createLiveThemeController,
   DARK_THEME,
+  formatShellExitMessage,
   LIGHT_THEME,
   parseHexRgb,
+  patchTerminalRenderer,
+  proposeFullWidthDimensions,
   resolveTerminalTheme,
+  TERMINAL_FONT_FAMILY,
   THEME_COLOR_SLOTS,
 } from '../src/terminal-theme.ts'
 
@@ -115,5 +119,78 @@ describe('terminal theme', () => {
     } finally {
       warnSpy.mockRestore()
     }
+  })
+
+  it('defines a cross-platform monospace font stack', () => {
+    expect(TERMINAL_FONT_FAMILY).toContain('ui-monospace')
+    expect(TERMINAL_FONT_FAMILY).toContain('SFMono-Regular')
+    expect(TERMINAL_FONT_FAMILY).toContain('Menlo')
+    expect(TERMINAL_FONT_FAMILY).toContain('monospace')
+  })
+
+  it('patches renderer once to disable scrollbar erasure and add 2 px font headroom', () => {
+    let metrics = { width: 8, height: 16, baseline: 13 }
+    const origScrollbar = vi.fn()
+    const resize = vi.fn()
+    const renderer = {
+      renderScrollbar: origScrollbar,
+      measureFont: () => ({ width: 8, height: 16, baseline: 13 }),
+      remeasureFont: () => {
+        metrics = renderer.measureFont()
+      },
+      resize,
+      getMetrics: () => metrics,
+    }
+    const fakeTerm = { renderer, cols: 80, rows: 24 } as unknown as Pick<Terminal, 'renderer' | 'cols' | 'rows'>
+
+    patchTerminalRenderer(fakeTerm)
+    patchTerminalRenderer(fakeTerm)
+
+    renderer.renderScrollbar()
+    expect(origScrollbar).not.toHaveBeenCalled()
+    expect(metrics).toEqual({ width: 8, height: 18, baseline: 15 })
+    expect(resize).toHaveBeenCalledTimes(1)
+    expect(resize).toHaveBeenCalledWith(80, 24)
+  })
+
+  it('computes full-width grid dimensions without subtracting scrollbar space', () => {
+    vi.stubGlobal('window', {
+      getComputedStyle: () => ({
+        getPropertyValue: (name: string) => (name === 'padding-left' || name === 'padding-right' ? '4px' : '0px'),
+      }),
+    })
+    try {
+      const container = { clientWidth: 648, clientHeight: 360 } as HTMLElement
+      const fakeTerm = {
+        element: container,
+        renderer: { getMetrics: () => ({ width: 8, height: 18 }) },
+      } as unknown as Pick<Terminal, 'renderer' | 'element'>
+      // 648 - 4 - 4 = 640 => 80 full columns (FitAddon would drop to 78).
+      expect(proposeFullWidthDimensions(container, fakeTerm)).toEqual({ cols: 80, rows: 20 })
+      expect(
+        proposeFullWidthDimensions({ clientWidth: 0, clientHeight: 360 } as HTMLElement, {
+          element: { clientWidth: 0, clientHeight: 360 } as HTMLElement,
+          renderer: fakeTerm.renderer,
+        } as unknown as Pick<Terminal, 'renderer' | 'element'>),
+      ).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('formats pty:exit summaries into plain prose', () => {
+    expect(formatShellExitMessage('{"type":"exit","code":0}')).toBe('Shell exited. Press Enter to start a new one.')
+    expect(formatShellExitMessage('{"type":"exit","code":2}')).toBe(
+      'Shell exited with code 2. Press Enter to start a new one.',
+    )
+    expect(formatShellExitMessage('{"type":"signal","signal":"SIGKILL"}')).toBe(
+      'Shell stopped by signal SIGKILL. Press Enter to start a new one.',
+    )
+    expect(formatShellExitMessage('{"type":"closed"}')).toBe('Shell closed. Press Enter to start a new one.')
+    expect(formatShellExitMessage('{"type":"lost"}')).toBe(
+      'Shell connection lost. Press Enter to start a new one.',
+    )
+    expect(formatShellExitMessage('exit 0')).toBe('Shell exited (exit 0). Press Enter to start a new one.')
+    expect(formatShellExitMessage('')).toBe('Shell exited. Press Enter to start a new one.')
   })
 })

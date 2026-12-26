@@ -44,6 +44,7 @@ let pageFolderName: string | null = null
 let pageFolder: PageFolderFs | null = null
 let folderNotifyQueued = false
 let disposed = false
+let bootGen = 0
 
 let vm: KernelInstance | null = null
 let netStack: FknNetStack | null = null
@@ -133,19 +134,37 @@ function initFolder(folderName: string | null, readOnly: boolean): void {
 
 async function bootVm(msg: Extract<MainToPackageWorker, { type: 'boot' }>): Promise<void> {
   if (disposed) return
+  const myGen = ++bootGen
   ptyWriteChain = Promise.resolve()
+
+  const oldPty = pty
+  const oldVm = vm
+  pty = null
+  vm = null
+  if (oldPty) {
+    try {
+      oldPty.close()
+    } catch {}
+  }
+  if (oldVm) {
+    await oldVm.stop({ code: 0, reason: 'restart' }).catch(() => {})
+  }
+  pageFolder?.releaseOpenHandles()
+  if (disposed || myGen !== bootGen) return
+
   const support = await checkSupport()
-  if (disposed) return
+  if (disposed || myGen !== bootGen) return
   if (!support.ok) {
     post({ type: 'boot:unsupported', problems: support.problems, report: support })
     return
   }
 
   await workspace.hydrate()
-  if (disposed) return
+  if (disposed || myGen !== bootGen) return
 
   const log = (message: string): void => post({ type: 'log', message })
   await hostTools.cleanup()
+  if (disposed || myGen !== bootGen) return
   netStack?.close()
   const stack = createFknNetStack({ log })
   netStack = stack
@@ -177,7 +196,7 @@ async function bootVm(msg: Extract<MainToPackageWorker, { type: 'boot' }>): Prom
     throw err
   }
 
-  if (disposed) {
+  if (disposed || myGen !== bootGen) {
     if (netStack === stack) netStack = null
     stack.close()
     await kernel.stop({ code: 0, reason: 'closed-during-boot' }).catch(() => {})
@@ -186,7 +205,15 @@ async function bootVm(msg: Extract<MainToPackageWorker, { type: 'boot' }>): Prom
 
   vm = kernel
   await initGuestEnvironment(kernel, { busyboxSuidApk: msg.busyboxSuidApk }, log)
-  if (disposed) return
+  if (disposed || myGen !== bootGen) {
+    if (vm === kernel) {
+      vm = null
+      if (netStack === stack) netStack = null
+      stack.close()
+      await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    }
+    return
+  }
 
   const spawnOpts = pageFolderName
     ? {
@@ -197,8 +224,16 @@ async function bootVm(msg: Extract<MainToPackageWorker, { type: 'boot' }>): Prom
     : ptySize
 
   const shell = await kernel.spawn(undefined, undefined, spawnOpts)
-  if (disposed) {
-    shell.close()
+  if (disposed || myGen !== bootGen) {
+    try {
+      shell.close()
+    } catch {}
+    if (vm === kernel) {
+      vm = null
+      if (netStack === stack) netStack = null
+      stack.close()
+      await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    }
     return
   }
   pty = shell
@@ -227,10 +262,12 @@ async function bootVm(msg: Extract<MainToPackageWorker, { type: 'boot' }>): Prom
 
   void shell.ended.then(
     (end) => {
-      if (!disposed) post({ type: 'pty:exit', summary: JSON.stringify(end) })
+      if (!disposed && myGen === bootGen) post({ type: 'pty:exit', summary: JSON.stringify(end) })
     },
     (err: unknown) => {
-      if (!disposed) post({ type: 'pty:exit', summary: err instanceof Error ? err.message : String(err) })
+      if (!disposed && myGen === bootGen) {
+        post({ type: 'pty:exit', summary: err instanceof Error ? err.message : String(err) })
+      }
     },
   )
 }
@@ -269,25 +306,33 @@ async function handleRpc(msg: Extract<MainToPackageWorker, { type: 'rpc' }>): Pr
         break
       case 'shutdown': {
         disposed = true
+        ++bootGen
+        const closingPty = pty
+        pty = null
+        if (closingPty) {
+          try {
+            closingPty.close()
+          } catch {}
+        }
+        if (vm) {
+          const closing = vm
+          vm = null
+          ptyWriteChain = Promise.resolve()
+          await closing.stop({ code: 0, reason: 'close' }).catch(() => {})
+        }
+        pageFolder?.releaseOpenHandles()
+        pageFolder?.dispose()
         await hostTools.cleanup()
         for (const pending of pendingHostReqs.values()) {
           pending.reject(new Error('VM shutdown'))
         }
         pendingHostReqs.clear()
-        await workspace.flush().catch(() => {})
-        workspace.dispose()
-        pageFolder?.dispose()
         if (netStack) {
           netStack.close()
           netStack = null
         }
-        if (vm) {
-          const closing = vm
-          vm = null
-          pty = null
-          ptyWriteChain = Promise.resolve()
-          await closing.stop({ code: 0, reason: 'close' }).catch(() => {})
-        }
+        await workspace.flush().catch(() => {})
+        workspace.dispose()
         result = true
         break
       }

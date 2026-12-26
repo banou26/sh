@@ -28,6 +28,7 @@ const workspace = createWorkspaceEngine(memFs, opfs, {
 })
 
 let vm: KernelInstance | null = null
+let bootGen = 0
 let netStack: FknNetStack | null = null
 let pty: Pty | null = null
 let ptyWriteChain: Promise<void> = Promise.resolve()
@@ -130,14 +131,32 @@ const listDir = (dirPath: string): FsEntryInfo[] => {
 }
 
 async function bootVm(): Promise<void> {
+  const myGen = ++bootGen
   ptyWriteChain = Promise.resolve()
+
+  const oldPty = pty
+  const oldVm = vm
+  pty = null
+  vm = null
+  if (oldPty) {
+    try {
+      oldPty.close()
+    } catch {}
+  }
+  if (oldVm) {
+    await oldVm.stop({ code: 0, reason: 'restart' }).catch(() => {})
+  }
+  if (myGen !== bootGen) return
+
   const support = await checkSupport()
+  if (myGen !== bootGen) return
   if (!support.ok) {
     post({ type: 'boot:unsupported', problems: support.problems, report: support })
     return
   }
 
   await workspace.hydrate()
+  if (myGen !== bootGen) return
 
   const bootStart = performance.now()
   let compileMs: number | null = null
@@ -145,6 +164,7 @@ async function bootVm(): Promise<void> {
   const bootstrapPromise = fetchGuestBootstrapAssets(log)
 
   await hostTools.cleanup()
+  if (myGen !== bootGen) return
   netStack?.close()
   const stack = createFknNetStack({ log })
   netStack = stack
@@ -174,12 +194,49 @@ async function bootVm(): Promise<void> {
     throw err
   }
 
+  if (myGen !== bootGen) {
+    if (netStack === stack) netStack = null
+    stack.close()
+    await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    return
+  }
+
   vm = kernel
   const kernelReadyMs = Math.round(performance.now() - bootStart)
   const bootstrapAssets = await bootstrapPromise
+  if (myGen !== bootGen) {
+    if (vm === kernel) {
+      vm = null
+      if (netStack === stack) netStack = null
+      stack.close()
+      await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    }
+    return
+  }
   await initGuestEnvironment(kernel, bootstrapAssets, log)
+  if (myGen !== bootGen) {
+    if (vm === kernel) {
+      vm = null
+      if (netStack === stack) netStack = null
+      stack.close()
+      await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    }
+    return
+  }
 
   const shell = await kernel.spawn(undefined, undefined, ptySize)
+  if (myGen !== bootGen) {
+    try {
+      shell.close()
+    } catch {}
+    if (vm === kernel) {
+      vm = null
+      if (netStack === stack) netStack = null
+      stack.close()
+      await kernel.stop({ code: 0, reason: 'cancelled-during-boot' }).catch(() => {})
+    }
+    return
+  }
   pty = shell
   if (shell.cols !== ptySize.cols || shell.rows !== ptySize.rows) shell.resize(ptySize.cols, ptySize.rows)
   for (const data of typeahead.splice(0)) writePty(data)
@@ -219,8 +276,14 @@ async function bootVm(): Promise<void> {
   })()
 
   void shell.ended.then(
-    (end) => post({ type: 'pty:exit', summary: JSON.stringify(end) }),
-    (err: unknown) => post({ type: 'pty:exit', summary: err instanceof Error ? err.message : String(err) }),
+    (end) => {
+      if (myGen === bootGen) post({ type: 'pty:exit', summary: JSON.stringify(end) })
+    },
+    (err: unknown) => {
+      if (myGen === bootGen) {
+        post({ type: 'pty:exit', summary: err instanceof Error ? err.message : String(err) })
+      }
+    },
   )
 }
 

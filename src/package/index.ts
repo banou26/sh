@@ -1,5 +1,5 @@
 import { packages, relayWorker } from '@fkn/lib'
-import { FitAddon, init as initGhostty, Terminal } from 'ghostty-web'
+import { init as initGhostty, Terminal } from 'ghostty-web'
 
 import icon from '../../public/sh.svg?raw'
 import { createFknCloudPort } from '../cloud-fkn.ts'
@@ -8,7 +8,11 @@ import { validateFolderName } from '../page-folder.ts'
 import {
   applyDocumentThemeVars,
   createLiveThemeController,
+  formatShellExitMessage,
+  patchTerminalRenderer,
+  proposeFullWidthDimensions,
   resolveTerminalTheme,
+  TERMINAL_FONT_FAMILY,
   type LiveThemeController,
 } from '../terminal-theme.ts'
 import type { Folder, Host, Look, PageView, Shown } from './agreement.ts'
@@ -157,8 +161,8 @@ const CHUNK_FETCH_TIMEOUT_MS = 15_000
 const CHUNK_FETCH_RETRIES = 3
 const MIN_RESIZE_PX = 16
 const DRAWN_FALLBACK_MS = 4000
-const CLOSE_SYNC_TIMEOUT_MS = 900
-const CLOSE_SHUTDOWN_TIMEOUT_MS = 500
+const CLOSE_SHUTDOWN_TIMEOUT_MS = 800
+const CLOSE_SYNC_TIMEOUT_MS = 600
 const LAUNCHER_FALLBACK_MS = 500
 
 const textDecoder = new TextDecoder()
@@ -309,7 +313,7 @@ function isOpenableLinkUrl(raw: string): boolean {
 let launcherRendered = false
 let mountedByHost = false
 let sessionStarted = false
-let activeClose: (() => Promise<void>) | null = null
+let activeDestroy: (() => Promise<void>) | null = null
 
 function clearDocument(): void {
   document.head.querySelectorAll('style[data-sh]').forEach((el) => el.remove())
@@ -338,7 +342,7 @@ function createSession(
   initialLook: Look,
   host: Host,
   folderOpt?: { name: string; changed: () => void },
-): Shown {
+): { shown: Shown; destroy: () => Promise<void> } {
   const folderName = folderOpt ? validateFolderName(folderOpt.name) : null
   sessionStarted = true
   launcherRendered = false
@@ -357,9 +361,9 @@ function createSession(
   let transcript = ''
   let drawnTimer: ReturnType<typeof setTimeout> | null = null
   let closePromise: Promise<void> | null = null
+  let destroyPromise: Promise<void> | null = null
   let syncStarted = false
   let term: Terminal | null = null
-  let fitAddon: FitAddon | null = null
   let themeCtrl: LiveThemeController | null = null
   let resizeObserver: ResizeObserver | null = null
   let worker: Worker | null = null
@@ -459,12 +463,12 @@ function createSession(
   }
 
   const fitIfVisible = (): void => {
-    if (!term || !fitAddon || closing) return
+    if (!term || closing) return
     const rect = terminalEl.getBoundingClientRect()
     if (rect.width < MIN_RESIZE_PX || rect.height < MIN_RESIZE_PX) {
       return
     }
-    const dims = fitAddon.proposeDimensions()
+    const dims = proposeFullWidthDimensions(terminalEl, term)
     if (!dims || dims.cols < 2 || dims.rows < 2) {
       return
     }
@@ -490,8 +494,30 @@ function createSession(
     return true
   }
 
+  const onWindowFocus = (): void => {
+    if (closing || !term) return
+    const active = document.activeElement
+    if (!(active instanceof Node && terminalEl.contains(active))) {
+      term.focus()
+    }
+  }
+
   const onWindowKeyDown = (ev: KeyboardEvent): void => {
-    maybeForwardKey(ev)
+    if (maybeForwardKey(ev)) return
+    if (closing || !term) return
+    if (ev.isComposing || ev.keyCode === 229) return
+    const active = document.activeElement
+    if (
+      (active instanceof Node && terminalEl.contains(active)) ||
+      (ev.target instanceof Node && terminalEl.contains(ev.target))
+    ) {
+      return
+    }
+    term.focus()
+    const inputHandler = (term as unknown as {
+      inputHandler?: { handleKeyDown?: (event: KeyboardEvent) => void }
+    }).inputHandler
+    inputHandler?.handleKeyDown?.(ev)
   }
 
   const onAnchorActivate = (ev: MouseEvent): void => {
@@ -523,6 +549,7 @@ function createSession(
   }) as typeof window.open
 
   window.addEventListener('keydown', onWindowKeyDown, true)
+  window.addEventListener('focus', onWindowFocus)
   window.addEventListener('click', onAnchorActivate, true)
   window.addEventListener('auxclick', onAnchorActivate, true)
   rootEl.addEventListener('pointerdown', onRootPointerDown)
@@ -586,19 +613,18 @@ function createSession(
 
       const initialFontSize = applySizeStyle(rootEl, currentLook.size)
       const terminal = new Terminal({
+        fontFamily: TERMINAL_FONT_FAMILY,
         fontSize: initialFontSize,
         cursorBlink: true,
         scrollback: 5000,
         theme: resolveTerminalTheme(currentLook.theme, currentLook.accent),
       })
-      const addon = new FitAddon()
-      terminal.loadAddon(addon)
       terminal.open(terminalEl)
+      patchTerminalRenderer(terminal)
       terminal.textarea?.setAttribute('aria-describedby', hintEl.id)
       terminal.attachCustomKeyEventHandler((ev) => maybeForwardKey(ev))
 
       term = terminal
-      fitAddon = addon
       themeCtrl = createLiveThemeController(terminal, currentLook.theme, currentLook.accent)
 
       resizeObserver = new ResizeObserver(() => fitIfVisible())
@@ -743,7 +769,7 @@ function createSession(
         break
       case 'pty:exit':
         shellExited = true
-        term?.write(`\r\n[sh] shell exited (${msg.summary}); press Enter to restart\r\n`)
+        term?.write(`\r\n${formatShellExitMessage(msg.summary)}\r\n`)
         break
       case 'fs:persisted':
         syncController.notifyLocalPersisted()
@@ -807,6 +833,7 @@ function createSession(
       fetchAbort.abort()
       unsubAuth()
       window.removeEventListener('keydown', onWindowKeyDown, true)
+      window.removeEventListener('focus', onWindowFocus)
       window.removeEventListener('click', onAnchorActivate, true)
       window.removeEventListener('auxclick', onAnchorActivate, true)
       rootEl.removeEventListener('pointerdown', onRootPointerDown)
@@ -817,21 +844,26 @@ function createSession(
       themeCtrl = null
       term?.dispose()
       term = null
-      fitAddon = null
+      rootEl.remove()
+      styleEl.remove()
 
-      if (booted) {
-        const flushAndSync = async (): Promise<void> => {
-          await callInternalRpc<FlushResult>({ method: 'fs:flush' }).catch(() => {})
-          if (syncController.getState().accountName) {
-            await syncController.syncNow().catch(() => {})
-          }
-        }
-        await withTimeout(flushAndSync(), CLOSE_SYNC_TIMEOUT_MS)
-      }
-      syncController.stop()
       await withTimeout(callInternalRpc({ method: 'shutdown' }), CLOSE_SHUTDOWN_TIMEOUT_MS)
 
+      if (booted && syncController.getState().accountName) {
+        await withTimeout(syncController.syncNow().catch(() => {}), CLOSE_SYNC_TIMEOUT_MS)
+      }
+      syncController.stop()
+    })()
+    return closePromise
+  }
+
+  const destroy = (): Promise<void> => {
+    if (destroyPromise) return destroyPromise
+    destroyPromise = (async () => {
+      await close()
+      if (terminated) return
       terminated = true
+      window.removeEventListener('pagehide', onPageHide)
       for (const pending of pendingRpc.values()) {
         pending.reject(new Error('Terminal session closed'))
       }
@@ -839,21 +871,24 @@ function createSession(
       relayAbort.abort()
       w.terminate()
       worker = null
-      if (activeClose === close) {
-        activeClose = null
+      if (activeDestroy === destroy) {
+        activeDestroy = null
       }
-      rootEl.remove()
-      styleEl.remove()
     })()
-    return closePromise
+    return destroyPromise
   }
 
-  activeClose = close
+  const onPageHide = (): void => {
+    void destroy()
+  }
+  window.addEventListener('pagehide', onPageHide)
+
+  activeDestroy = destroy
 
   const folder: Folder | undefined = folderOpt
     ? {
-        walk: () => callRpc<Array<{ path: string; type: string; stamp: string }>>({ method: 'folder:walk' }),
-        read: (path: string) => callRpc<Uint8Array>({ method: 'folder:read', path }),
+        walk: () => callInternalRpc<Array<{ path: string; type: string; stamp: string }>>({ method: 'folder:walk' }),
+        read: (path: string) => callInternalRpc<Uint8Array>({ method: 'folder:read', path }),
         write: (path: string, data: Uint8Array, stamp?: string) => {
           const copy = new Uint8Array(data)
           return callRpc<boolean>(
@@ -870,7 +905,7 @@ function createSession(
       }
     : undefined
 
-  return {
+  const shown: Shown = {
     look(next: Partial<Look>): void {
       if (closing) return
       currentLook = { ...currentLook, ...next }
@@ -904,6 +939,8 @@ function createSession(
     close,
     ...(folder ? { folder } : {}),
   }
+
+  return { shown, destroy }
 }
 
 packages.onConnect(
@@ -914,11 +951,11 @@ packages.onConnect(
     }
     const pageView: PageView = {
       async show(look, host, folder) {
-        if (activeClose) {
-          await activeClose()
+        if (activeDestroy) {
+          await activeDestroy()
         }
-        const shown = createSession(look, host, folder)
-        void closed.then(() => shown.close())
+        const { shown, destroy } = createSession(look, host, folder)
+        void closed.then(() => destroy())
         return shown
       },
     }

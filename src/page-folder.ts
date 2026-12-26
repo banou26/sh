@@ -89,6 +89,8 @@ export class PageFolderFs implements Fs {
   readonly #mem = new MemoryFs()
   #readOnly: boolean
   readonly #unsubscribe: () => void
+  readonly #writersByIno = new Map<number | bigint, number>()
+  #writerEpoch = 0
 
   constructor(opts: PageFolderFsOptions = {}) {
     this.#readOnly = Boolean(opts.readOnly)
@@ -103,6 +105,15 @@ export class PageFolderFs implements Fs {
 
   setReadOnly(readOnly: boolean): void {
     this.#readOnly = Boolean(readOnly)
+  }
+
+  releaseOpenHandles(): void {
+    this.#writerEpoch++
+    this.#writersByIno.clear()
+  }
+
+  close(): void {
+    this.releaseOpenHandles()
   }
 
   dispose(): void {
@@ -123,7 +134,25 @@ export class PageFolderFs implements Fs {
     return `${String(attr.ino ?? 0)}:${String(attr.version ?? 0)}`
   }
 
-  #wrapFile(file: FsFile, path: string, append: boolean): FsFile {
+  #trackWriter(path: string): () => void {
+    const ino = this.#mem.stat(path)?.ino ?? 0
+    const epoch = this.#writerEpoch
+    this.#writersByIno.set(ino, (this.#writersByIno.get(ino) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (epoch !== this.#writerEpoch) return
+      const next = (this.#writersByIno.get(ino) ?? 0) - 1
+      if (next <= 0) {
+        this.#writersByIno.delete(ino)
+      } else {
+        this.#writersByIno.set(ino, next)
+      }
+    }
+  }
+
+  #wrapFile(file: FsFile, path: string, append: boolean, releaseWriter?: () => void): FsFile {
     const wrapped: FsFile = {
       read: (offset, length) => file.read(offset, length),
       getattr: file.getattr ? () => this.#maskAttr(file.getattr!() as FsAttr) : undefined,
@@ -134,7 +163,14 @@ export class PageFolderFs implements Fs {
           }
         : undefined,
       fsync: file.fsync ? () => file.fsync!() : undefined,
-      close: file.close ? () => file.close!() : undefined,
+      close: releaseWriter
+        ? () => {
+            releaseWriter()
+            return file.close?.()
+          }
+        : file.close
+          ? () => file.close!()
+          : undefined,
     }
     if (file.write) {
       const innerWrite = file.write.bind(file)
@@ -180,15 +216,20 @@ export class PageFolderFs implements Fs {
   }
 
   open(path: string, flags: FsOpenFlags): FsFile {
-    if (flags.write || flags.truncate) {
+    const writable = flags.write || flags.truncate
+    if (writable) {
       this.#assertWritable(path)
     }
-    return this.#wrapFile(this.#mem.open(path, flags), path, flags.append)
+    const file = this.#mem.open(path, flags)
+    const releaseWriter = writable ? this.#trackWriter(path) : undefined
+    return this.#wrapFile(file, path, flags.append, releaseWriter)
   }
 
   create(path: string, mode: number): FsFile {
     this.#assertWritable(path)
-    return this.#wrapFile(this.#mem.create(path, mode), path, false)
+    const file = this.#mem.create(path, mode)
+    const releaseWriter = this.#trackWriter(path)
+    return this.#wrapFile(file, path, false, releaseWriter)
   }
 
   mkdir(path: string, mode: number): void {
@@ -279,6 +320,7 @@ export class PageFolderFs implements Fs {
     }
     if (!existing) return false
     if (existing.type === 'dir' && this.#mem.list(norm).length > 0) return false
+    if (existing.type === 'file' && (this.#writersByIno.get(existing.ino ?? 0) ?? 0) > 0) return false
     if (this.#stampOf(existing) !== stamp) return false
     this.#mem.rm(norm)
     return true

@@ -116,4 +116,38 @@ describe('vm worker', () => {
     expect([pty.cols, pty.rows]).toEqual([160, 48])
     await vi.waitFor(() => expect(pty.writes).toEqual(['early ', 'ls\r']))
   })
+
+  it('closes the previous pty and stops the previous kernel on restart', async () => {
+    const makeKernel = (stop: ReturnType<typeof vi.fn>, close: ReturnType<typeof vi.fn>) => ({
+      spawn: vi.fn(async () => ({
+        cols: 80,
+        rows: 24,
+        output: new ReadableStream<Uint8Array>(),
+        ended: new Promise(() => {}),
+        write: async () => {},
+        resize: () => {},
+        close,
+      })),
+      stop,
+      stats: () => ({ cpus: 1 }),
+      memoryMiB: 512,
+    })
+    const stop1 = vi.fn(async () => {})
+    const close1 = vi.fn()
+    const stop2 = vi.fn(async () => {})
+    const close2 = vi.fn()
+    h.kernel = makeKernel(stop1, close1)
+    const worker = await loadWorker()
+
+    worker.send({ type: 'boot', cols: 80, rows: 24 })
+    await vi.waitFor(() => expect(worker.posted.filter((m) => m.type === 'boot:ready')).toHaveLength(1))
+
+    h.kernel = makeKernel(stop2, close2)
+    worker.send({ type: 'boot', cols: 80, rows: 24 })
+    await vi.waitFor(() => expect(worker.posted.filter((m) => m.type === 'boot:ready')).toHaveLength(2))
+
+    expect(close1).toHaveBeenCalledTimes(1)
+    expect(stop1).toHaveBeenCalledWith({ code: 0, reason: 'restart' })
+    expect(stop2).not.toHaveBeenCalled()
+  })
 })

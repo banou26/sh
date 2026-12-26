@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { createKernel, type KernelInstance } from 'unkernel/node'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { patchUnkernelWasmBytes } from '../scripts/unkernel-patch.mjs'
 import { PageFolderFs } from '../src/page-folder.ts'
@@ -201,6 +201,36 @@ describe('unkernel 9p patches (APP-2265, APP-2266, APP-2330)', () => {
       expect(rw.exitCode).toBe(0)
       expect(dec.decode(pageFolder.read('/rw.txt'))).toBe('ok\n')
       expect(guestChanges).toBeGreaterThan(beforeHostWrite)
+    }, 60_000)
+
+    it('refuses removeEntry while Linux holds a file open for writing', async () => {
+      hostReplace(pageFolder, '/open.md', 'start\n')
+      await new Promise((r) => setTimeout(r, 25))
+
+      const proc = kernel.exec(
+        '/bin/sh',
+        [
+          '-c',
+          'exec 3>>/home/user/pages/open.md; : > /home/user/pages/ready.flag; while [ -e /home/user/pages/ready.flag ]; do sleep 0.02; done; printf "done\\n" >&3; exec 3>&-',
+        ],
+        { encoding: 'utf8' },
+      )
+      await vi.waitFor(
+        () => {
+          expect(pageFolder.walk().some((e) => e.path === '/ready.flag')).toBe(true)
+        },
+        { timeout: 10_000, interval: 10 },
+      )
+      const liveStamp = pageFolder.walk().find((e) => e.path === '/open.md')!.stamp
+      expect(pageFolder.removeEntry('/open.md', liveStamp)).toBe(false)
+      const flag = pageFolder.walk().find((e) => e.path === '/ready.flag')!
+      expect(pageFolder.removeEntry('/ready.flag', flag.stamp)).toBe(true)
+      const out = await proc
+      expect(out.exitCode).toBe(0)
+      expect(dec.decode(pageFolder.read('/open.md'))).toContain('done\n')
+      await new Promise((r) => setTimeout(r, 25))
+      const finalStamp = pageFolder.walk().find((e) => e.path === '/open.md')!.stamp
+      expect(pageFolder.removeEntry('/open.md', finalStamp)).toBe(true)
     }, 60_000)
   })
 })
