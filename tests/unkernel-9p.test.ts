@@ -26,10 +26,11 @@ function makeLines(count: number, prefix: string): string {
   return `${out.join('\n')}\n`
 }
 
-function hostReplace(folder: PageFolderFs, path: string, content: string): void {
+function hostReplace(folder: PageFolderFs, path: string, content: string): string {
   const cur = folder.walk().find((e) => e.path === path)
   const ok = folder.write(path, enc.encode(content), cur?.stamp)
-  expect(ok).toBe(true)
+  expect(typeof ok).toBe('string')
+  return ok as string
 }
 
 function hostDelete(folder: PageFolderFs, path: string): void {
@@ -231,6 +232,81 @@ describe('unkernel 9p patches (APP-2265, APP-2266, APP-2330)', () => {
       await new Promise((r) => setTimeout(r, 25))
       const finalStamp = pageFolder.walk().find((e) => e.path === '/open.md')!.stamp
       expect(pageFolder.removeEntry('/open.md', finalStamp)).toBe(true)
+    }, 60_000)
+
+    it('keeps last-read stamp across host write, vim-style replace, backup+recreate, append, sed -i, and empty read', async () => {
+      const s1 = hostReplace(pageFolder, '/a.md', 'v1\n')
+      expect('read' in pageFolder.walk().find((e) => e.path === '/a.md')!).toBe(false)
+      await new Promise((r) => setTimeout(r, 25))
+
+      const read1 = await kernel.exec('/bin/cat', ['/home/user/pages/a.md'], { encoding: 'utf8' })
+      expect(read1.exitCode).toBe(0)
+      expect(read1.stdout).toBe('v1\n')
+      expect(pageFolder.walk().find((e) => e.path === '/a.md')?.read).toBe(s1)
+
+      const s2 = hostReplace(pageFolder, '/a.md', 'v2\n')
+      expect(s2).not.toBe(s1)
+      expect(pageFolder.walk().find((e) => e.path === '/a.md')?.stamp).toBe(s2)
+      expect(pageFolder.walk().find((e) => e.path === '/a.md')?.read).toBe(s1)
+      await new Promise((r) => setTimeout(r, 25))
+
+      // Vim-style temp write + rename over `/a.md`.
+      const vimSave = await kernel.exec(
+        '/bin/sh',
+        ['-c', 'printf "vim-save\\n" > /home/user/pages/.a.tmp && mv /home/user/pages/.a.tmp /home/user/pages/a.md'],
+        { encoding: 'utf8' },
+      )
+      expect(vimSave.exitCode).toBe(0)
+      const afterVim = pageFolder.walk().find((e) => e.path === '/a.md')!
+      expect(afterVim.stamp).not.toBe(s1)
+      expect(afterVim.stamp).not.toBe(s2)
+      expect(afterVim.read).toBe(s1)
+
+      // Backup move + recreate at `/a.md`.
+      const backupSave = await kernel.exec(
+        '/bin/sh',
+        ['-c', 'mv /home/user/pages/a.md /home/user/pages/a.md~ && printf "rebuilt\\n" > /home/user/pages/a.md'],
+        { encoding: 'utf8' },
+      )
+      expect(backupSave.exitCode).toBe(0)
+      const afterBackup = pageFolder.walk().find((e) => e.path === '/a.md')!
+      expect(afterBackup.stamp).not.toBe(afterVim.stamp)
+      expect(afterBackup.read).toBe(s1)
+
+      // Append leaves `read` at `s1`.
+      const app = await kernel.exec('/bin/sh', ['-c', 'echo x >> /home/user/pages/a.md'], { encoding: 'utf8' })
+      expect(app.exitCode).toBe(0)
+      const afterAppend = pageFolder.walk().find((e) => e.path === '/a.md')!
+      expect(afterAppend.stamp).not.toBe(afterBackup.stamp)
+      expect(afterAppend.read).toBe(s1)
+
+      // Reading again advances `read` to the current stamp.
+      const read2 = await kernel.exec('/bin/cat', ['/home/user/pages/a.md'], { encoding: 'utf8' })
+      expect(read2.exitCode).toBe(0)
+      expect(read2.stdout).toBe('rebuilt\nx\n')
+      expect(pageFolder.walk().find((e) => e.path === '/a.md')?.read).toBe(afterAppend.stamp)
+
+      // Real `sed -i` reads `sed2`, writes a temp file, and renames it over `/sed.md`,
+      // carrying `sed2` onto the replacement inode.
+      const sed1 = hostReplace(pageFolder, '/sed.md', 'alpha\n')
+      await new Promise((r) => setTimeout(r, 25))
+      const sed2 = hostReplace(pageFolder, '/sed.md', 'alpha-host\n')
+      await new Promise((r) => setTimeout(r, 25))
+      const sedRun = await kernel.exec('/bin/sed', ['-i', 's/alpha/beta/', '/home/user/pages/sed.md'], {
+        encoding: 'utf8',
+      })
+      expect(sedRun.exitCode).toBe(0)
+      const afterSed = pageFolder.walk().find((e) => e.path === '/sed.md')!
+      expect(afterSed.stamp).not.toBe(sed1)
+      expect(afterSed.stamp).not.toBe(sed2)
+      expect(afterSed.read).toBe(sed2)
+
+      // 0-byte empty file read records `read === stamp`.
+      const emptyStamp = hostReplace(pageFolder, '/empty.md', '')
+      await new Promise((r) => setTimeout(r, 25))
+      const emptyCat = await kernel.exec('/bin/cat', ['/home/user/pages/empty.md'], { encoding: 'utf8' })
+      expect(emptyCat.exitCode).toBe(0)
+      expect(pageFolder.walk().find((e) => e.path === '/empty.md')?.read).toBe(emptyStamp)
     }, 60_000)
   })
 })

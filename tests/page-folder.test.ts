@@ -41,7 +41,8 @@ describe('PageFolderFs', () => {
     const folder = new PageFolderFs({ onGuestChange })
 
     expect(folder.walk()).toEqual([])
-    expect(folder.write('/dir/note.md', enc.encode('v1'))).toBe(true)
+    const createdStamp = folder.write('/dir/note.md', enc.encode('v1'))
+    expect(typeof createdStamp).toBe('string')
     expect(folder.write('/dir/note.md', enc.encode('overwrite'))).toBe(false)
     expect(folder.write('/dir', enc.encode('as-file'))).toBe(false)
     expect(folder.write('/dir/note.md/child', enc.encode('bad-parent'))).toBe(false)
@@ -52,14 +53,16 @@ describe('PageFolderFs', () => {
     const dirEntry = entries.find((e) => e.path === '/dir')
     expect(fileEntry?.type).toBe('file')
     expect(dirEntry?.type).toBe('dir')
-    expect(fileEntry?.stamp).toBeTruthy()
+    expect(fileEntry?.stamp).toBe(createdStamp)
 
     expect(folder.write('/dir/note.md', enc.encode('v2'), '999:999')).toBe(false)
     expect(dec.decode(folder.read('/dir/note.md'))).toBe('v1')
 
-    expect(folder.write('/dir/note.md', enc.encode('v2'), fileEntry!.stamp)).toBe(true)
+    const replacedStamp = folder.write('/dir/note.md', enc.encode('v2'), fileEntry!.stamp)
+    expect(typeof replacedStamp).toBe('string')
     expect(dec.decode(folder.read('/dir/note.md'))).toBe('v2')
     const updated = folder.walk().find((e) => e.path === '/dir/note.md')!
+    expect(updated.stamp).toBe(replacedStamp)
     expect(updated.stamp).not.toBe(fileEntry!.stamp)
 
     // Write with stamp on missing or dir fails
@@ -85,7 +88,7 @@ describe('PageFolderFs', () => {
     const onGuestChange = vi.fn()
     const folder = new PageFolderFs({ onGuestChange })
 
-    expect(folder.write('/a.md', enc.encode('hello'))).toBe(true)
+    expect(typeof folder.write('/a.md', enc.encode('hello'))).toBe('string')
     const before = folder.walk().find((e) => e.path === '/a.md')!
     expect(folder.getattr('/a.md').version).toBe(0)
 
@@ -100,12 +103,12 @@ describe('PageFolderFs', () => {
 
   it('appends at the live file size when opened with O_APPEND', () => {
     const folder = new PageFolderFs()
-    expect(folder.write('/log.txt', enc.encode('aa'))).toBe(true)
+    expect(typeof folder.write('/log.txt', enc.encode('aa'))).toBe('string')
 
     const fh = folder.open('/log.txt', { read: true, write: true, truncate: false, append: true })
     // Host grows the file before guest writes with a stale offset.
     const st = folder.walk().find((e) => e.path === '/log.txt')!
-    expect(folder.write('/log.txt', enc.encode('aabbcc'), st.stamp)).toBe(true)
+    expect(typeof folder.write('/log.txt', enc.encode('aabbcc'), st.stamp)).toBe('string')
     fh.write!(2, enc.encode('dd'))
     expect(dec.decode(folder.read('/log.txt'))).toBe('aabbccdd')
   })
@@ -118,7 +121,7 @@ describe('PageFolderFs', () => {
     expect(() => folder.create('/g.txt', 0o644)).toThrow(/EROFS/)
     expect(() => folder.mkdir('/sub', 0o755)).toThrow(/EROFS/)
     expect(() => folder.symlink('/lnk', '/g.txt')).toThrow(/EROFS/)
-    expect(folder.write('/h.txt', enc.encode('host'))).toBe(true)
+    expect(typeof folder.write('/h.txt', enc.encode('host'))).toBe('string')
     expect(() => folder.open('/h.txt', { read: true, write: true, truncate: false, append: false })).toThrow(/EROFS/)
     expect(() => folder.open('/h.txt', { read: true, write: false, truncate: true, append: false })).toThrow(/EROFS/)
     expect(() => folder.setattr('/h.txt', { mode: 0o600 })).toThrow(/EROFS/)
@@ -140,7 +143,7 @@ describe('PageFolderFs', () => {
 
   it('refuses removeEntry while a file has open writable handles', () => {
     const folder = new PageFolderFs()
-    expect(folder.write('/open.md', enc.encode('initial'))).toBe(true)
+    expect(typeof folder.write('/open.md', enc.encode('initial'))).toBe('string')
     const stamp = folder.walk().find((e) => e.path === '/open.md')!.stamp
 
     // Read-only handles do not block removal.
@@ -149,7 +152,7 @@ describe('PageFolderFs', () => {
     rd.close?.()
 
     // Re-create and open two writable handles, plus test rename preserves protection.
-    expect(folder.write('/open.md', enc.encode('v1'))).toBe(true)
+    expect(typeof folder.write('/open.md', enc.encode('v1'))).toBe('string')
     const v1Stamp = folder.walk().find((e) => e.path === '/open.md')!.stamp
     const w1 = folder.open('/open.md', { read: true, write: true, truncate: false, append: true })
     const w2 = folder.open('/open.md', { read: false, write: true, truncate: false, append: true })
@@ -176,5 +179,106 @@ describe('PageFolderFs', () => {
     expect(folder.removeEntry('/created.md', createdStamp)).toBe(false)
     fresh.close?.()
     expect(folder.removeEntry('/created.md', createdStamp)).toBe(true)
+  })
+
+  it('tracks last-read stamps on files across moves, replacements, recreates, and writes', () => {
+    const folder = new PageFolderFs()
+    folder.mkdir('/sub', 0o755)
+    folder.symlink('/link', '/a.md')
+    const v1 = folder.write('/a.md', enc.encode('v1'))
+    expect(typeof v1).toBe('string')
+
+    // Unread files, dirs, and symlinks omit `read`.
+    const initial = folder.walk()
+    for (const entry of initial) {
+      expect('read' in entry).toBe(false)
+    }
+
+    // Reading records the live stamp at read time; 0-byte read at offset 0 records too.
+    const rd = folder.open('/a.md', { read: true, write: false, truncate: false, append: false })
+    expect(dec.decode(rd.read(0, 64) as Uint8Array)).toBe('v1')
+    expect(folder.walk().find((e) => e.path === '/a.md')?.read).toBe(v1)
+
+    const emptyStamp = folder.write('/empty.md', new Uint8Array(0))
+    const emptyRd = folder.open('/empty.md', { read: true, write: false, truncate: false, append: false })
+    expect(emptyRd.read(0, 64)).toEqual(new Uint8Array(0))
+    expect(folder.walk().find((e) => e.path === '/empty.md')?.read).toBe(emptyStamp)
+
+    // Host write, EOF probe at offset > 0, and guest append all leave `read` at v1.
+    const v2 = folder.write('/a.md', enc.encode('v2'), v1 as string)
+    expect(v2).not.toBe(v1)
+    expect(rd.read(2, 64)).toEqual(new Uint8Array(0))
+    const wf = folder.open('/a.md', { read: true, write: true, truncate: false, append: true })
+    wf.write!(0, enc.encode('+'))
+    wf.close?.()
+    expect(folder.walk().find((e) => e.path === '/a.md')?.read).toBe(v1)
+
+    // Vim / sed -i save via temp file + rename over `/a.md` inherits `v1`.
+    const tmp = folder.create('/a.md.tmp', 0o644)
+    tmp.write!(0, enc.encode('vim'))
+    tmp.close?.()
+    folder.rename('/a.md.tmp', '/a.md')
+    const afterVim = folder.walk().find((e) => e.path === '/a.md')!
+    expect(afterVim.stamp).not.toBe(v1)
+    expect(afterVim.stamp).not.toBe(v2)
+    expect(afterVim.read).toBe(v1)
+
+    // Reading the replaced file updates `read` to the current stamp.
+    const rd2 = folder.open('/a.md', { read: true, write: false, truncate: false, append: false })
+    expect(dec.decode(rd2.read(0, 64) as Uint8Array)).toBe('vim')
+    expect(folder.walk().find((e) => e.path === '/a.md')?.read).toBe(afterVim.stamp)
+
+    // Backup-move + recreate at `/a.md` preserves the stamp from before the move on both paths.
+    const beforeBackup = afterVim.stamp
+    folder.rename('/a.md', '/a.md~')
+    expect(folder.walk().find((e) => e.path === '/a.md~')?.read).toBe(beforeBackup)
+    const recreated = folder.create('/a.md', 0o644)
+    recreated.write!(0, enc.encode('recreated'))
+    recreated.close?.()
+    expect(folder.walk().find((e) => e.path === '/a.md')?.read).toBe(beforeBackup)
+
+    // Remove + recreate by guest preserves `read`.
+    folder.remove('/a.md', false)
+    const recreated2 = folder.create('/a.md', 0o644)
+    recreated2.close?.()
+    expect(folder.walk().find((e) => e.path === '/a.md')?.read).toBe(beforeBackup)
+
+    // Renaming a read file over an existing unread file clears `read`.
+    folder.write('/unread.md', enc.encode('u'))
+    folder.rename('/a.md', '/unread.md')
+    expect('read' in folder.walk().find((e) => e.path === '/unread.md')!).toBe(false)
+
+    // Reading a renamed open fd updates the moved inode without overwriting the old path memory.
+    const moved = folder.open('/a.md~', { read: true, write: false, truncate: false, append: false })
+    folder.rename('/a.md~', '/a-renamed.md')
+    const renamedHostStamp = folder.write('/a-renamed.md', enc.encode('newer'), beforeBackup)
+    expect(dec.decode(moved.read(0, 64) as Uint8Array)).toBe('newer')
+    expect(folder.walk().find((e) => e.path === '/a-renamed.md')?.read).toBe(renamedHostStamp)
+    const freshAtOld = folder.create('/a.md~', 0o644)
+    freshAtOld.close?.()
+    expect(folder.walk().find((e) => e.path === '/a.md~')?.read).toBe(beforeBackup)
+
+    // Directory rename preserves `read` on children across remove + recreate.
+    const childStamp = folder.write('/sub/item.md', enc.encode('item'))
+    const childRd = folder.open('/sub/item.md', { read: true, write: false, truncate: false, append: false })
+    childRd.read(0, 64)
+    childRd.close?.()
+    folder.rename('/sub', '/sub2')
+    expect(folder.walk().find((e) => e.path === '/sub2/item.md')?.read).toBe(childStamp)
+    folder.remove('/sub2/item.md', false)
+    const subChildRecreated = folder.create('/sub2/item.md', 0o644)
+    subChildRecreated.close?.()
+    expect(folder.walk().find((e) => e.path === '/sub2/item.md')?.read).toBe(childStamp)
+
+    // Host removeEntry remembers path for guest recreate, while host-recreated untouched file omits `read`.
+    const hostStamp = folder.walk().find((e) => e.path === '/a-renamed.md')!.stamp
+    expect(folder.removeEntry('/a-renamed.md', hostStamp)).toBe(true)
+    const hostRecreated = folder.write('/a-renamed.md', enc.encode('host-new'))
+    expect(typeof hostRecreated).toBe('string')
+    expect('read' in folder.walk().find((e) => e.path === '/a-renamed.md')!).toBe(false)
+    expect(folder.removeEntry('/a-renamed.md', hostRecreated as string)).toBe(true)
+    const guestAfterHostRm = folder.create('/a-renamed.md', 0o644)
+    guestAfterHostRm.close?.()
+    expect(folder.walk().find((e) => e.path === '/a-renamed.md')?.read).toBe(renamedHostStamp)
   })
 })

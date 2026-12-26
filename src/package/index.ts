@@ -887,11 +887,14 @@ function createSession(
 
   const folder: Folder | undefined = folderOpt
     ? {
-        walk: () => callInternalRpc<Array<{ path: string; type: string; stamp: string }>>({ method: 'folder:walk' }),
+        walk: () =>
+          callInternalRpc<Array<{ path: string; type: string; stamp: string; read?: string }>>({
+            method: 'folder:walk',
+          }),
         read: (path: string) => callInternalRpc<Uint8Array>({ method: 'folder:read', path }),
         write: (path: string, data: Uint8Array, stamp?: string) => {
           const copy = new Uint8Array(data)
-          return callRpc<boolean>(
+          return callRpc<string | false>(
             { method: 'folder:write', path, data: copy, ...(stamp !== undefined ? { stamp } : {}) },
             [copy.buffer],
           )

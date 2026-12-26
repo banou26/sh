@@ -23,11 +23,11 @@ export type Host = {
 
 /** Every path begins with a slash. */
 export type Folder = {
-  /** All that is in it, in any order. The type of a file is `file`. It has another `stamp` for each content, and keeps it when it is only moved. */
-  walk: () => Promise<{ path: string; type: string; stamp: string }[]>
+  /** All that is in it, in any order. The type of a file is `file`. It has another `stamp` for each content, and keeps it when it is only moved. `read` is the last `stamp` that a program read over 9p, kept across moves and replacements at the same path. */
+  walk: () => Promise<{ path: string; type: string; stamp: string; read?: string }[]>
   read: (path: string) => Promise<Uint8Array>
-  /** Makes a file, with the folders that it needs, or replaces the one that has this `stamp`. Answers false, and does nothing, when another one is there by then. */
-  write: (path: string, data: Uint8Array, stamp?: string) => Promise<boolean>
+  /** Makes a file, with the folders that it needs, or replaces the one that has this `stamp`. Answers with the new `stamp`, or false without doing anything when another one is there by then. */
+  write: (path: string, data: Uint8Array, stamp?: string) => Promise<string | false>
   /** Takes away the file that has this `stamp`, or a folder that has nothing in it. Answers false when it stays. */
   remove: (path: string, stamp?: string) => Promise<boolean>
 }

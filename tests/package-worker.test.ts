@@ -149,7 +149,9 @@ describe('package vm worker', () => {
       path: '/note.md',
       data: new TextEncoder().encode('final words'),
     })
-    expect(wrote).toMatchObject({ ok: true, result: true })
+    expect(wrote.ok).toBe(true)
+    expect(typeof wrote.result).toBe('string')
+    const writeStamp = wrote.result as string
 
     worker.send(bootMsg())
     await vi.waitFor(() => expect(worker.posted.filter((m) => m.type === 'boot:ready')).toHaveLength(1))
@@ -160,8 +162,27 @@ describe('package vm worker', () => {
 
     const walk = await worker.rpc({ method: 'folder:walk' })
     expect(walk.ok).toBe(true)
-    const entries = walk.result as Array<{ path: string; type: string; stamp: string }>
-    expect(entries).toEqual([expect.objectContaining({ path: '/note.md', type: 'file' })])
+    const entries = walk.result as Array<{ path: string; type: string; stamp: string; read?: string }>
+    expect(entries).toEqual([expect.objectContaining({ path: '/note.md', type: 'file', stamp: writeStamp })])
+    expect('read' in entries[0]!).toBe(false)
+
+    // Reading via the guest 9p handle records `read` matching the written stamp.
+    expect(h.pageFolder).not.toBeNull()
+    const pageFolder = h.pageFolder as unknown as {
+      open: (p: string, flags: { read: boolean; write: boolean; truncate: boolean; append: boolean }) => {
+        read: (offset: number, length: number) => Uint8Array
+        close?: () => void
+      }
+    }
+    const fh = pageFolder.open('/note.md', { read: true, write: false, truncate: false, append: false })
+    expect(new TextDecoder().decode(fh.read(0, 64))).toBe('final words')
+    fh.close?.()
+
+    const walkAfterRead = await worker.rpc({ method: 'folder:walk' })
+    expect(walkAfterRead.ok).toBe(true)
+    expect(walkAfterRead.result).toEqual([
+      expect.objectContaining({ path: '/note.md', type: 'file', stamp: writeStamp, read: writeStamp }),
+    ])
 
     const read = await worker.rpc({ method: 'folder:read', path: '/note.md' })
     expect(read.ok).toBe(true)
